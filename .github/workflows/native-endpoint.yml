@@ -1,0 +1,599 @@
+name: Native UniFi management address experiment
+on:
+  push:
+    branches: [ci/verify-bridge-248]
+    paths: [.github/workflows/native-endpoint.yml]
+permissions: {}
+jobs:
+  endpoint:
+    name: Native address and port on ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04, cpu: x86_64 }
+          - { arch: arm64, runner: ubuntu-24.04-arm, cpu: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      ARCH: ${{ matrix.arch }}
+      CPU: ${{ matrix.cpu }}
+    steps:
+      - name: Check interface metadata, stock Core and HTTPS reachability on the same host IP
+        run: |
+          #!/usr/bin/env bash
+          # A disposable, offline test of two native Core configuration inputs.
+          # Use --self-test to exercise only the loopback fixtures with Node 22+.
+          set -euo pipefail
+          temp=$(mktemp -d)
+          trap 'rm -rf -- "$temp"' EXIT
+          cd "$temp"
+          cat > endpoint.cjs <<'NODE'
+          'use strict';
+          // Offline experiment, only for a disposable unclaimed 6.0.24 console.
+          // No changes to Core's scripts, startup command, bridge address or nginx.
+          const fs = require('node:fs');
+          const http = require('node:http');
+          const net = require('node:net');
+          const dgram = require('node:dgram');
+          const {execFileSync} = require('node:child_process');
+          const {isDeepStrictEqual} = require('node:util');
+          const {createRequire} = require('node:module');
+          const os = require('node:os');
+
+          const lan = '192.0.2.1', dir = '/run/native-lab', loop = '127.0.0.1';
+          const service = '/usr/share/unifi-core/app/service.js';
+          const fields = ['NODE_ENV','NODE_CONFIG_DIR','NODE_APP_INSTANCE','NODE_CONFIG'];
+          const phases = {baseline:0, local:0, port:11443, address:0, both:11443, alternate:10443, reset:0};
+          function check(condition) { if (!condition) throw Error('check failed'); }
+          function configure(original, phase) {
+              check(Object.hasOwn(phases,phase));
+              const cfg = structuredClone(original);
+              if (phase === 'baseline' || phase === 'reset') return cfg;
+              check(cfg.discovery && typeof cfg.discovery.discoveryClientUrl === 'string');
+              const url = new URL(cfg.discovery.discoveryClientUrl);
+              check(url.protocol==='http:' && url.port==='11002' && !url.username && !url.password);
+              url.hostname = loop;
+              if (['address','both','alternate'].includes(phase)) url.port='11012';
+              cfg.discovery.discoveryClientUrl = url.href.replace(/\/$/, '');
+              if (phases[phase]) cfg.ports = {...cfg.ports,https:phases[phase]};
+              return cfg;
+          }
+          function amend(body, source, advertised=lan) {
+              // Restrict changes to exactly one known IPv4 record belonging to the
+              // test container. No virtual interfaces, routes or MAC addresses change.
+              check(net.isIPv4(advertised) && !advertised.startsWith('127.') && advertised!=='0.0.0.0');
+              check(net.isIPv4(source) && source!==advertised && !source.startsWith('127.'));
+              const data = JSON.parse(body);
+              const interfaces = data?.interfaces ?? data;
+              const matches = interfaces.eth0?.filter?.(x=>x?.address===source &&
+                  (x.family==='IPv4' || x.family===4) && !x.internal);
+              check(matches?.length===1);
+              const record = matches[0];
+              if(record.cidr!=null) {
+                  const [ip, prefix, extra] = record.cidr.split('/');
+                  check(ip===source && extra===undefined && /^([0-9]|[1-2][0-9]|3[0-2])$/.test(prefix));
+                  record.cidr = advertised+'/'+prefix;
+              }
+              record.address=advertised;
+              return JSON.stringify(data);
+          }
+          function adapter(source, upstream, counts, advertised=lan, notify=()=>{}) {
+              return http.createServer((req,res)=>{
+                  const target = req.method==='GET' && req.url.split('?')[0]==='/interfaces';
+                  const headers = {...req.headers, host:loop+':'+upstream};
+                  if(target) headers['accept-encoding']='identity';
+                  // Always dial the stock loopback service. No dynamic proxy target.
+                  const send = http.request({host:loop,port:upstream,method:req.method,path:req.url,headers}, incoming=>{
+                      if(!target || incoming.statusCode!==200) {
+                          res.writeHead(incoming.statusCode,incoming.headers);
+                          incoming.pipe(res);
+                          return;
+                      }
+                      counts.calls++;
+                      const parts=[];
+                      let length=0;
+                      incoming.on('data', chunk=>{
+                          length+=chunk.length;
+                          if(length>262144) { incoming.destroy(); res.destroy(); return; }
+                          parts.push(chunk);
+                      });
+                      incoming.on('error',()=>res.destroy());
+                      incoming.on('end',()=>{
+                          let body=Buffer.concat(parts);
+                          try {
+                              body=Buffer.from(amend(body,source,advertised));
+                              counts.changed++;
+                          } catch { counts.unchanged++; }
+                          notify();
+                          const h={...incoming.headers,'content-length':body.length};
+                          for(const key of ['transfer-encoding','etag','last-modified','content-md5']) delete h[key];
+                          res.writeHead(200,h);
+                          res.end(body);
+                      });
+                  });
+                  send.on('error',()=>{if(!res.headersSent) res.writeHead(502); res.end();});
+                  req.on('error',()=>send.destroy());
+                  req.pipe(send);
+              });
+          }
+          function environment() {
+              const pid = execFileSync('systemctl',['show','-p','MainPID','--value','unifi-core'],{encoding:'utf8'}).trim();
+              check(/^[1-9][0-9]*$/.test(pid));
+              // Node may replace its process title. Inspect the actual systemd launch command.
+              const launch = execFileSync('systemctl',['show','-p','ExecStart','--value','unifi-core'],{encoding:'utf8'});
+              check(launch.includes(service) && !launch.includes('generated.js'));
+              const env={};
+              for(const entry of fs.readFileSync('/proc/'+pid+'/environ','utf8').split('\0')){
+                  const pos=entry.indexOf('='), key=entry.slice(0,pos);
+                  if(fields.includes(key)) env[key]=entry.slice(pos+1);
+              }
+              return env;
+          }
+          function sameReportLayout(src){
+              const start=src.indexOf('reported:{...o,name:d,hostname:Rr(),ip:t,mgmt_port:y.ports.https,ipAddrs:r');
+              return start>=0 && src.slice(start-500,start).includes('let[t,r,o,n,i,a,{wans:s},c]=await Promise.all([an(),odt(),') &&
+                src.includes('an=H2e') && src.includes('await V2e()') &&
+                src.includes('let{interfaces:e}=await Ac()') && src.includes('fW.find(o=>e[o.id])') &&
+                src.includes('e[t]?.find(o=>o.family==="IPv4")');
+          }
+          function readConfig(env) {
+              // Reproduce only the config module in a new process if separately installed.
+              // This is supplementary evidence. It cannot establish the published state.
+              let value='unavailable';
+              try {
+                  for(const key of fields) if(env[key]!==undefined)process.env[key]=env[key];
+                  process.chdir('/usr/share/unifi-core/app');
+                  const config=createRequire(service)('config');
+                  const v=config.ports?.https;
+                  if([443,11443,10443].includes(v))value=v;
+              } catch {}
+              return value;
+          }
+          function decode(b,header,source) {
+              if(b.length<4 || b.readUInt16BE()!==header || b.readUInt16BE(2)!==b.length-4)return;
+              const ips=[]; let port=0, consoleModel=false;
+              for(let i=4;i<b.length;){
+                  if(i+3>b.length)return;
+                  const tag=b[i], n=b.readUInt16BE(i+1); i+=3;
+                  if(i+n>b.length)return;
+                  if((tag===12||tag===21) && b.subarray(i,i+n).equals(Buffer.from('UOSSERVER')))consoleModel=true;
+                  if((tag===2||tag===47) && n===10){
+                      const ip=b.subarray(i+6,i+10).join('.');
+                      ips.push(ip===lan?'lan':ip===source?'bridge':'other');
+                  }
+                  if(tag===15 && n===4 && b.readUInt16BE(i)===1)port=b.readUInt16BE(i+2);
+                  i+=n;
+              }
+              if(consoleModel)return {ips,port};
+          }
+          function probe(query, header, source) {
+              return new Promise(resolve=>{
+                  const s=dgram.createSocket('udp4');
+                  const timer=setTimeout(()=>{s.close();resolve('no reply');},2000);
+                  s.on('message',b=>{
+                      const result=decode(b,header,source);
+                      if(result){clearTimeout(timer);s.close();resolve(result);}
+                  });
+                  s.bind(0,loop,()=>{
+                      s.setBroadcast(true);
+                      s.send(Buffer.from(query,'hex'),10001,'127.255.255.255');
+                  });
+              });
+          }
+          function self() {
+              const entries=os.networkInterfaces().eth0.filter(x=>x.family==='IPv4' && !x.internal);
+              check(entries.length===1 && entries[0].address!==lan);
+              return entries[0].address;
+          }
+          async function main(){
+              const [cmd,phase]=process.argv.slice(2);
+              process.umask(0o077);
+              check(fs.existsSync(dir+'/isolated'));
+              if(cmd==='preflight'){
+                  const src=fs.readFileSync(service,'utf8');
+                  console.log('CHECK cloud inputs match recorded lookup and port source',sameReportLayout(src));
+                  console.log('CHECK bundle references',JSON.stringify(Object.fromEntries(
+                      ['networkApplicationReportIp','ports.https','mgmt_port','UOS_SYSTEM_IP','UOS_MANAGEMENT_PORT',
+                       '11443','discoveryClientUrl','/interfaces'].map(k=>[k,src.split(k).length-1]))));
+                  const env=environment();
+                  const cfg=JSON.parse(env.NODE_CONFIG);
+                  configure(cfg,'both');
+                  fs.writeFileSync(dir+'/original',env.NODE_CONFIG,{flag:'wx'});
+                  return;
+              }
+              if(cmd==='serve'){
+                  const counts={calls:0,changed:0,unchanged:0};
+                  const server=adapter(self(),11002,counts,lan,save);
+                  function save(){fs.writeFileSync(dir+'/counts.next',JSON.stringify(counts));fs.renameSync(dir+'/counts.next',dir+'/counts');}
+                  server.listen(11012,loop,save);
+                  return;
+              }
+              const cfg=configure(JSON.parse(fs.readFileSync(dir+'/original','utf8')),phase);
+              if(cmd==='prepare'){
+                  const json=JSON.stringify(cfg);
+                  check(!json.includes("'"));
+                  fs.writeFileSync(dir+'/environment',"NODE_CONFIG='"+json+"'\n");
+                  return;
+              }
+              check(cmd==='measure');
+              const env=environment();
+              check(isDeepStrictEqual(JSON.parse(env.NODE_CONFIG),cfg));
+              const ip=self();
+              const v1=await probe('01000000',0x0100,ip), v2=await probe('02080000',0x0209,ip);
+              const counts=JSON.parse(fs.readFileSync(dir+'/counts','utf8'));
+              const matches=cfg.ports?.https===phases[phase] && phases[phase]!==0;
+              console.log('OBS',JSON.stringify({phase,stockBundle:true,configApplied:true,requestedPortSet:matches,
+                  configModulePort:readConfig(env),discovery:{v1,v2},interfaceCallsCumulative:counts}));
+          }
+          module.exports={amend,configure,adapter,decode,sameReportLayout};
+          if(require.main===module)main().catch(()=>{console.error('Native lab check failed at',process.argv[2]);process.exitCode=1;});
+          NODE
+          cat > endpoint.test.cjs <<'NODE'
+          'use strict';
+          // Offline fixtures only. HTTP requests stay on ephemeral loopback ports.
+          const test = require('node:test');
+          const assert = require('node:assert/strict');
+          const http = require('node:http');
+          const {once} = require('node:events');
+          const {configure, amend, adapter, decode} = require('./endpoint.cjs');
+
+          const lan = '192.0.2.1', source = '198.51.100.7', loop = '127.0.0.1';
+          const original = {
+              discovery:{discoveryClientUrl:'http://host.test:11002', active:true},
+              ports:{https:443,other:9999}, unrelated:{keep:['one','two']}
+          };
+          for (const [phase, socket, port] of [
+              ['baseline','host.test:11002',443], ['local','127.0.0.1:11002',443],
+              ['port','127.0.0.1:11002',11443], ['address','127.0.0.1:11012',443],
+              ['both','127.0.0.1:11012',11443], ['alternate','127.0.0.1:11012',10443],
+              ['reset','host.test:11002',443]
+          ]) {
+              test('configuration phase ' + phase, () => {
+                  const input = structuredClone(original);
+                  const result = configure(input, phase);
+                  assert.deepEqual(result, {...original,
+                      discovery:{...original.discovery,discoveryClientUrl:'http://'+socket},
+                      ports:{...original.ports, https:port}});
+                  result.unrelated.keep.push('extra');
+                  assert.deepEqual(input, original);
+              });
+          }
+          test('reject unknown phases and incompatible discovery endpoints', () => {
+              for (const key of ['missing','constructor','__proto__']) assert.throws(()=>configure(original,key));
+              for (const url of ['https://host.test:11002','http://host.test:9090','http://user@host.test:11002',null])
+                  assert.throws(()=>configure({discovery:{discoveryClientUrl:url}},'both'));
+              const cfg = configure({discovery:original.discovery},'alternate');
+              assert.deepEqual(cfg.ports, {https:10443});
+          });
+
+          const record = {address:source,family:'IPv4',internal:false,mac:'02:00:00:00:00:01',
+              netmask:'255.255.255.0',cidr:source+'/24',other:{index:3}};
+          const interfaces = {eth0:[record,{family:'IPv6',address:'2001:db8::1'},
+              {family:4,address:'198.51.100.8'}], eth1:[structuredClone(record)], lo:[{address:loop,internal:true}]};
+          const fixture = {interfaces,details:{name:'démo'}};
+          const expected = structuredClone(fixture);
+          Object.assign(expected.interfaces.eth0[0], {address:lan,cidr:lan+'/24'});
+          test('only the matching external eth0 IPv4 and its CIDR change', () => {
+              assert.deepEqual(JSON.parse(amend(JSON.stringify(fixture),source)),expected);
+              const flat = {eth0:[{address:source,family:4}]};
+              assert.deepEqual(JSON.parse(amend(JSON.stringify(flat),source)),{eth0:[{address:lan,family:4}]});
+          });
+          test('reject missing, ambiguous, internal, malformed and unfamiliar records', () => {
+              for (const data of [{},{eth1:[record]}, {eth0:{}}, {eth0:[record,record]},
+                  ...[{family:'IPv6'},{internal:true},{address:lan},{cidr:source+'/33'},
+                      {cidr:lan+'/24'},{cidr:source+'/24/'},{cidr:source+'/24/extra'}].map(change=>({eth0:[{...record,...change}]}))])
+                  assert.throws(()=>amend(JSON.stringify(data),source));
+              for (const ip of ['invalid',loop,lan]) assert.throws(()=>amend(JSON.stringify(fixture),ip));
+          });
+
+          async function listen(t,server) {
+              server.listen(0,loop);
+              await once(server,'listening');
+              t.after(()=>server.close());
+              return server.address().port;
+          }
+          async function setup(t,handler) {
+              const upstream = http.createServer(handler);
+              const port = await listen(t,upstream);
+              const counts = {calls:0,changed:0,unchanged:0};
+              const proxy = await listen(t,adapter(source,port,counts));
+              function request(path='/interfaces',method='GET',body='') {
+                  return new Promise((resolve,reject)=>{
+                      const req = http.request({host:loop,port:proxy,path,method,agent:false,
+                          headers:{'accept-encoding':'gzip','x-fixture':'yes'}},res=>{
+                          const chunks = [];
+                          res.on('data',chunk=>chunks.push(chunk));
+                          res.on('error',reject);
+                          res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,body:Buffer.concat(chunks)}));
+                      });
+                      req.setTimeout(3000,()=>req.destroy(Error('timeout')));
+                      req.on('error',reject);
+                      req.end(body);
+                  });
+              }
+              return {request,counts,port,upstream};
+          }
+          test('rewrite only a matching GET and recalculate response byte length', async t=>{
+              const {request,counts,port} = await setup(t,(req,res)=>{
+                  assert.equal(req.headers.host,loop+':'+port);
+                  assert.equal(req.headers['accept-encoding'],'identity');
+                  assert.equal(req.headers['x-fixture'],'yes');
+                  assert.equal(req.url,'/interfaces?query=1');
+                  res.writeHead(200,{'content-type':'application/json',etag:'stale','last-modified':'old','content-md5':'stale'});
+                  res.write(' ');
+                  res.end(JSON.stringify(fixture));
+              });
+              const {status,headers,body} = await request('/interfaces?query=1');
+              assert.equal(status,200);
+              assert.equal(headers['content-type'],'application/json');
+              assert.equal(Number(headers['content-length']),body.length);
+              for (const h of ['transfer-encoding','etag','last-modified','content-md5']) assert.equal(headers[h],undefined);
+              assert.deepEqual(JSON.parse(body),expected);
+              assert.deepEqual(counts,{calls:1,changed:1,unchanged:0});
+          });
+          test('forward unrelated routes, POST bodies and upstream failures unchanged', async t=>{
+              const raw = JSON.stringify(fixture);
+              const {request,counts} = await setup(t,async(req,res)=>{
+                  const chunks = [];
+                  for await (const chunk of req) chunks.push(chunk);
+                  res.writeHead(req.url==='/interfaces' && req.method==='GET'?503:200,{etag:'original'});
+                  res.end(req.method==='POST'?Buffer.concat(chunks):raw);
+              });
+              for(const [path,method,code] of [['/interfaces/status','GET',200],['/interfaces','POST',200],['/interfaces','GET',503]]) {
+                  const response = await request(path,method,method==='POST'?raw:'');
+                  assert.equal(response.status,code);
+                  assert.equal(response.headers.etag,'original');
+                  assert.equal(response.body.toString(),raw);
+              }
+              assert.deepEqual(counts,{calls:0,changed:0,unchanged:0});
+          });
+          test('unknown response schema and invalid JSON pass through byte-for-byte', async t=>{
+              let raw;
+              const {request, counts} = await setup(t,(_,res)=>res.end(raw));
+              for (raw of [Buffer.from(' { "interfaces": {"other": []} } '), Buffer.from([0xff,0xfe,0x01])])
+                  assert.deepEqual((await request()).body,raw);
+              assert.deepEqual(counts,{calls:2,changed:0,unchanged:2});
+          });
+          test('unavailable upstream returns 502', async t=>{
+              const {request,upstream} = await setup(t,()=>{});
+              await new Promise(resolve=>upstream.close(resolve));
+              assert.equal((await request()).status,502);
+          });
+          test('bound the buffered interface response to 256 KiB', async t=>{
+              let size = 262144;
+              const {request} = await setup(t,(_,res)=>res.end(Buffer.alloc(size,32)));
+              assert.equal((await request()).body.length,size);
+              size++;
+              await assert.rejects(request(),{code:'ECONNRESET'});
+          });
+
+          const u16 = x=>Buffer.from([x>>>8,x&255]);
+          const tlv = (type,value)=>Buffer.concat([Buffer.from([type]),u16(value.length),value]);
+          const addr = ip=>Buffer.from([2,0,0,0,0,1,...ip.split('.').map(Number)]);
+          function packet(header,...fields) {
+              const payload = Buffer.concat(fields);
+              return Buffer.concat([u16(header),u16(payload.length),payload]);
+          }
+          for (const [header,tag,port] of [[0x0100,12,11443],[0x0209,21,10443]]) {
+              test('decode console response '+header.toString(16)+' without exposing raw addresses',()=>{
+                  const bytes = packet(header,tlv(tag,Buffer.from('UOSSERVER')),tlv(2,addr(lan)),
+                      tlv(47,addr(source)),tlv(2,addr('203.0.113.5')),tlv(93,Buffer.from('unused')),
+                      tlv(15,Buffer.concat([u16(1),u16(port)])));
+                  assert.deepEqual(decode(bytes,header,source),{ips:['lan','bridge','other'],port});
+                  assert.equal(decode(bytes,header+1,source),undefined);
+                  for(let i=0;i<bytes.length;i++) assert.equal(decode(bytes.subarray(0,i),header,source),undefined);
+              });
+          }
+          test('ignore unrelated models and invalid TLVs even after a model match',()=>{
+              const model = tlv(12,Buffer.from('UOSSERVER'));
+              for(const bytes of [packet(256,tlv(12,Buffer.from('OTHER'))),packet(256,tlv(12,Buffer.from('UOSSERVER').map(x=>x|128))),packet(256,model,Buffer.from([1])),
+                  packet(256,model,Buffer.from([2,0,10,0]))]) assert.equal(decode(bytes,256,source),undefined);
+              const bytes = packet(256,model,tlv(2,Buffer.alloc(9)),tlv(15,Buffer.concat([u16(2),u16(443)])));
+              assert.deepEqual(decode(bytes,256,source),{ips:[],port:0});
+          });
+          NODE
+          cat > run.sh <<'SHELL'
+          #!/usr/bin/env bash
+          # Run only inside a disposable GitHub-hosted Ubuntu VM.
+          set -euo pipefail
+          test "${GITHUB_ACTIONS:-}" = true && test "${RUNNER_ENVIRONMENT:-}" = github-hosted || exit 2
+          test "${RUNNER_OS:-}" = Linux
+          test "$(uname -m)" = "$CPU"
+          umask 077
+          base=ab198547154ddb38377acc3c7762997b04f48db2
+          root="$RUNNER_TEMP/native-disposable"
+          mkdir "$root"
+          cp endpoint.cjs "$root/"
+          cd "$root"
+          git init -q upstream
+          git -C upstream fetch --quiet --no-tags --depth=1 https://github.com/lemker/unifi-os-server.git "$base"
+          git -C upstream checkout --quiet --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$base"
+          grep -Fxq 'FROM ghcr.io/lemker/uosserver:afd1c817e292-multiarch' upstream/Dockerfile
+          docker build --pull --network=none --platform "linux/$ARCH" -t lab/upstream:local upstream
+          test "$(docker image inspect lab/upstream:local -f '{{.Architecture}}')" = "$ARCH"
+          docker compose -f upstream/docker-compose.yaml config --format json > template.json
+          python3 - <<'PY'
+          import json, pathlib
+          s=json.loads(pathlib.Path("template.json").read_text())["services"]["unifi-os-server"]
+          assert s["container_name"]=="unifi-os-server"
+          assert "UOS_CLOUD_REPORT_OVERRIDE" not in s["environment"]
+          s.pop("networks",None)
+          s["image"]="lab/upstream:local"
+          s["restart"]="no"
+          s["environment"]["UOS_SYSTEM_IP"]="192.0.2.1"
+          s["environment"]["HARDWARE_PLATFORM"]="synology"
+          for v in s["volumes"]:
+              assert v["type"]=="bind"
+              if v["target"]=="/sys/fs/cgroup":
+                  assert v["source"]==v["target"]
+              else:
+                  assert v["source"].startswith("/path/to/unifi-os-server/")
+                  v["source"]=str(pathlib.Path.cwd()/"data"/pathlib.Path(v["source"]).name)
+          s["ports"]=["192.0.2.1:11443:443/tcp","192.0.2.1:8080:8080/tcp","192.0.2.1:10001:10002/udp"]
+          pathlib.Path("lab.json").write_text(json.dumps({"services":{"unifi-os-server":s}}))
+          PY
+          cleanup(){
+            set +e
+            if [[ -S "$lab/docker.sock" ]]; then
+              sudo docker -H "$sock" rm -f unifi-os-server >/dev/null 2>&1
+            fi
+            if [[ -s "$lab/docker.pid" ]]; then
+              pid=$(sudo cat "$lab/docker.pid")
+              if sudo ip netns pids uos-server | grep -Fxq "$pid"; then sudo kill -TERM "$pid"; fi
+            fi
+            sudo ip netns del uos-client
+            sudo ip netns del uos-server
+          }
+          trap 'echo "::error::Lab stopped at line $LINENO"' ERR
+          lab="$RUNNER_TEMP/uos-engine"
+          mkdir -p "$lab"
+          sock="unix://$lab/docker.sock"
+          # This daemon and the simulated LAN client have only a veth link between
+          # them. Neither namespace has a default route or a physical uplink.
+          sudo ip netns add uos-server
+          trap cleanup EXIT
+          sudo ip netns add uos-client
+          sudo ip link add lab-host netns uos-server type veth peer name lab-client netns uos-client
+          sudo ip -n uos-server addr add 192.0.2.1/24 dev lab-host
+          sudo ip -n uos-client addr add 192.0.2.2/24 dev lab-client
+          sudo ip -n uos-client addr add 192.0.2.3/24 dev lab-client
+          sudo ip -n uos-server link set lab-host up
+          sudo ip -n uos-client link set lab-client up
+          for ns in uos-server uos-client; do
+            sudo ip -n "$ns" link set lo up
+            test -z "$(sudo ip -n "$ns" route show default)"
+          done
+          printf '{}\n' > "$lab/daemon.json"
+          # Enter only the network namespace. ip netns exec remounts sysfs
+          # and hides the cgroup mount required by the Docker daemon.
+          sudo nsenter --net=/run/netns/uos-server -- test -e /sys/fs/cgroup/cgroup.controllers
+          sudo nsenter --net=/run/netns/uos-server -- dockerd --config-file "$lab/daemon.json" \
+            --host "$sock" --exec-root /run/uos-lab --data-root "$lab/data" \
+            --pidfile "$lab/docker.pid" --log-level warn > "$lab/daemon.log" 2>&1 &
+          engine=$!
+          d() { sudo env DOCKER_HOST="$sock" docker "$@"; }
+          client() { sudo ip netns exec uos-client "$@"; }
+          compose() { d compose -p bridge-test -f lab.json "$@"; }
+          for try in {1..45}; do
+            if d info >/dev/null 2>&1; then break; fi
+            if ! sudo kill -0 "$engine" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if ! d info >/dev/null 2>&1; then
+            tail -n 12 "$lab/daemon.log"
+            exit 1
+          fi
+          test "$(d info --format '{{.DockerRootDir}}')" = "$lab/data"
+          test -z "$(sudo ip -n uos-server route show default)"
+          echo "Transferring stock image through the local Unix socket"
+          docker image save lab/upstream:local | d image load
+          server=unifi-os-server
+          exec_lab() { d exec "$server" "$@"; }
+          web() { client curl --noproxy '*' -kfSs --interface "$1" --max-time 4 -o /dev/null "https://192.0.2.1:$port/"; }
+          port=11443
+          ready(){
+            exec_lab sh -ec '
+                systemctl is-active --quiet unifi-core
+                systemctl is-active --quiet unifi
+                systemctl is-active --quiet uos-discovery-client
+                systemctl is-active --quiet nginx
+                curl -fsS --max-time 3 -o /dev/null http://127.0.0.1/api/ping
+            ' >/dev/null 2>&1 && web 192.0.2.2 2>/dev/null
+          }
+          wait_for_health(){
+            local start=$SECONDS
+            until ready; do
+              if (( SECONDS-start > $1 )); then return 1; fi
+              sleep 4
+            done
+          }
+          immutable(){
+            test "$(exec_lab sha256sum /usr/share/unifi-core/app/service.js)" = "$bundle"
+            test "$(exec_lab sha256sum /data/uos_uuid)" = "$uuid"
+            exec_lab test ! -e /usr/share/unifi-core/app/uos-lan-report.generated.js
+            exec_lab grep -Fxq 'system_ip=192.0.2.1' /data/unifi/data/system.properties
+            test -z "$(sudo ip -n uos-server route show default)"
+            test -z "$(sudo ip -n uos-client route show default)"
+          }
+          scratch=/run/native-lab
+          unit=/run/systemd/system/unifi-core.service.d
+          probe(){ exec_lab node24 "$scratch/endpoint.cjs" "$@"; }
+          compose up -d --pull never
+          wait_for_health 240
+          uuid=$(exec_lab sha256sum /data/uos_uuid)
+          bundle=$(exec_lab sha256sum /usr/share/unifi-core/app/service.js)
+          immutable
+          exec_lab mkdir -m 700 "$scratch"
+          exec_lab touch "$scratch/isolated"
+          d cp endpoint.cjs "$server:$scratch/endpoint.cjs"
+          probe preflight
+          d exec -d "$server" node24 "$scratch/endpoint.cjs" serve
+          for _ in {1..20}; do
+            if exec_lab test -f "$scratch/counts"; then break; fi
+            sleep 1
+          done
+          exec_lab test -f "$scratch/counts"
+          exec_lab mkdir -p "$unit"
+          summary="$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Unclaimed stock 6.0.24 on $ARCH"
+            echo
+            echo '| Phase | HTTPS through host 11443 | Internal HTTPS listeners responding | Raw loopback discovery and interface activity |'
+            echo '| --- | --- | --- | --- |'
+          } >> "$summary"
+          failures=0
+          for phase in baseline local port address both alternate reset; do
+            echo "PHASE $phase"
+            if [[ "$phase" != baseline ]]; then
+              if [[ "$phase" == reset ]]; then
+                exec_lab rm -f "$unit/95-native-lab.conf" "$scratch/environment"
+              else
+                probe prepare "$phase"
+                exec_lab sh -ec 'printf "%s\n" "[Service]" "EnvironmentFile=/run/native-lab/environment" > /run/systemd/system/unifi-core.service.d/95-native-lab.conf'
+              fi
+              exec_lab systemctl daemon-reload
+              exec_lab systemctl reset-failed unifi-core || true
+              prior=$(exec_lab systemctl show unifi-core -p MainPID --value)
+              exec_lab systemctl restart --no-block unifi-core
+              for _ in {1..40}; do
+                next=$(exec_lab systemctl show unifi-core -p MainPID --value)
+                if [[ "$next" != "$prior" && "$next" != 0 ]]; then break; fi
+                sleep 1
+              done
+              sleep 7
+            fi
+            ok=no
+            if wait_for_health 88; then ok=yes; fi
+            sleep 4
+            immutable
+            responding=""
+            for internal in 443 11443 10443; do
+              if exec_lab curl -ksS --max-time 3 -o /dev/null "https://127.0.0.1:$internal/" 2>/dev/null; then
+                responding="$responding $internal"
+              fi
+            done
+            if observation=$(probe measure "$phase" 2>/dev/null); then
+              echo "$observation"
+            else
+              observation="no measurement"
+              failures=$((failures+1))
+            fi
+            echo "HEALTH $phase services-and-host=$ok internal-https=$responding"
+            echo "| $phase | $ok | $responding | \`$observation\` |" >> "$summary"
+            if [[ "$ok" != yes ]]; then failures=$((failures+1)); fi
+          done
+          compose down --timeout 60
+          compose up -d --pull never
+          wait_for_health 240
+          immutable
+          exec_lab test ! -e "$scratch"
+          exec_lab test ! -e "$unit/95-native-lab.conf"
+          echo 'Recreation restored stock runtime and preserved the original bundle, identity and inform setting.' | tee -a "$summary"
+          echo 'These observations do not establish what Site Manager receives. There is no default route or account in the lab.' >> "$summary"
+          test "$failures" -eq 0
+          SHELL
+          node --test endpoint.test.cjs
+          if [[ "${1:-}" == --self-test ]]; then exit 0; fi
+          bash run.sh
