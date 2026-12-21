@@ -393,6 +393,102 @@ jobs:
               assert.deepEqual(decode(bytes,256,source),{ips:[],port:0});
           });
           NODE
+          cat > observer.cjs <<'NODE'
+          // Diagnostic client for an offline, disposable, unclaimed console only.
+          // Use the Node debugger inside this namespace to read the two *inputs* to
+          // the report. Never invoke cloud publishing, retrieve a report or log state.
+          'use strict';
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const {execFileSync,execFile} = require('node:child_process');
+          const {pathToFileURL} = require('node:url');
+          const {sameReportLayout}=require('./endpoint.cjs');
+          const pause=ms=>new Promise(r=>setTimeout(r,ms));
+          async function observe(filename,endpoint,timeout=14000) {
+              const source=fs.readFileSync(filename,'utf8');
+              if(!sameReportLayout(source)) return 'unrecognised layout';
+              const file=pathToFileURL(filename).href;
+              const list=await (await fetch('http://127.0.0.1:'+endpoint+'/json/list',
+                  {redirect:'error',signal:AbortSignal.timeout(1800)})).json();
+              if(list.length!==1 || list[0].url!==file)return 'unexpected entrypoint';
+              const url=new URL(list[0].webSocketDebuggerUrl);
+              if(url.protocol!=='ws:'||url.hostname!=='127.0.0.1'||url.port!==String(endpoint))return 'nonlocal';
+              const ws=new WebSocket(url);
+              await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject;});
+              let seq=0, script, frame, paused=false;
+              const waiters=new Map();
+              const call=(method,params={})=>new Promise((resolve,reject)=>{
+                  const id=++seq;
+                  waiters.set(id,{resolve,reject});
+                  ws.send(JSON.stringify({method,params,id}));
+              });
+              ws.onmessage=ev=>{
+                  const m=JSON.parse(ev.data);
+                  if(m.id) {
+                      const waiter=waiters.get(m.id);
+                      if(waiter) {waiters.delete(m.id);if(m.error) waiter.reject(Error('diagnostic command'));else waiter.resolve(m.result);}
+                  } else if(m.method==='Debugger.scriptParsed' && m.params.url===file) script=m.params.scriptId;
+                  else if(m.method==='Debugger.paused') {
+                      paused=true;
+                      frame=m.params.callFrames.find(f=>f.location.scriptId===script)?.callFrameId;
+                      if(!frame) call('Debugger.resume').catch(()=>{});
+                  } else if(m.method==='Debugger.resumed') paused=false;
+              };
+              try {
+                  await call('Debugger.enable');
+                  if(!script)return 'script unavailable';
+                  const ids=[];
+                  for(const label of ['H2e','V2e','Rr','H','ue','xe']){
+                      const loc=new RegExp('(?:function '+label+'\\(\\)|\\b'+label+'=(?:async )?\\(\\)=>)\\{').exec(source);
+                      if(!loc) continue;
+                      const parts=source.slice(0,loc.index+loc[0].length).split('\n');
+                      const b=await call('Debugger.setBreakpoint',{location:{
+                          scriptId:script,lineNumber:parts.length-1,columnNumber:parts.at(-1).length
+                      }}).catch(()=>null);
+                      if(b)ids.push(b.breakpointId);
+                  }
+                  const start=Date.now();
+                  while(!frame && Date.now()-start<timeout){
+                      if(!paused) await call('Debugger.pause').catch(()=>{});
+                      await pause(150);
+                  }
+                  if(!frame)return 'no relevant stack';
+                  await Promise.all(ids.map(breakpointId=>call('Debugger.removeBreakpoint',{breakpointId})));
+                  // Read the same cached address selector and config field as the
+                  // report constructor. Return only a category and an allowlisted port.
+                  const expression='an().then(ip=>[ip==="192.0.2.1"?"lan":!ip?"missing":"other",[443,11443,10443].includes(y.ports.https)?y.ports.https:0])';
+                  const result=await call('Debugger.evaluateOnCallFrame',{callFrameId:frame,expression,
+                      objectGroup:'lab',silent:true,returnByValue:false});
+                  await call('Debugger.resume');
+                  if(result.exceptionDetails || !result.result?.objectId)return 'selector unavailable';
+                  const pair=await call('Runtime.awaitPromise',{promiseObjectId:result.result.objectId,returnByValue:true});
+                  const value=pair.result?.value;
+                  if(!Array.isArray(value)||value.length!==2||!['lan','other','missing'].includes(value[0])||
+                     ![0,443,11443,10443].includes(value[1]))return 'unknown input';
+                  return value;
+              } finally {
+                  if(paused)await call('Debugger.resume').catch(()=>{});
+                  await call('Debugger.disable').catch(()=>{});
+                  ws.close();
+              }
+          }
+          module.exports={observe};
+          if(require.main===module){
+              const timer=setTimeout(()=>{console.log('INPUTS timeout');process.exit(1);},22000);
+              (async()=>{
+                  if(!fs.existsSync('/run/native-lab/isolated'))throw Error();
+                  const listeners=execFileSync('ss',['-ltnH','sport','=',':19229'],{encoding:'utf8'}).trim().split('\n');
+                  if(listeners.length!==1||!listeners[0].includes('127.0.0.1:19229'))throw Error();
+                  // Exercise normal status requests only. No response body is retained.
+                  const traffic=setInterval(()=>execFile('curl',['-ks','--max-time','2','--noproxy','*','-o','/dev/null','https://127.0.0.1/api/system'],()=>{}),900);
+                  traffic.unref();
+                  const pair=await observe('/usr/share/unifi-core/app/service.js',19229);
+                  clearInterval(traffic);
+                  console.log('INPUTS', JSON.stringify(pair));
+                  if(!Array.isArray(pair))process.exitCode=1;
+              })().catch(()=>{console.log('INPUTS unavailable');process.exitCode=1;}).finally(()=>clearTimeout(timer));
+          }
+          NODE
           cat > run.sh <<'SHELL'
           #!/usr/bin/env bash
           # Run only inside a disposable GitHub-hosted Ubuntu VM.
@@ -404,7 +500,7 @@ jobs:
           base=ab198547154ddb38377acc3c7762997b04f48db2
           root="$RUNNER_TEMP/native-disposable"
           mkdir "$root"
-          cp endpoint.cjs "$root/"
+          cp endpoint.cjs observer.cjs "$root/"
           cd "$root"
           git init -q upstream
           git -C upstream fetch --quiet --no-tags --depth=1 https://github.com/lemker/unifi-os-server.git "$base"
@@ -532,6 +628,9 @@ jobs:
           d exec -i "$server" sh -ec 'cat > /run/native-lab/endpoint.cjs' < endpoint.cjs
           test "$(sha256sum endpoint.cjs | cut -d' ' -f1)" = "$(exec_lab sha256sum "$scratch/endpoint.cjs" | cut -d' ' -f1)"
           probe preflight
+          d exec -i "$server" sh -ec 'cat > /run/native-lab/observer.cjs' < observer.cjs
+          test "$(sha256sum observer.cjs | cut -d' ' -f1)" = "$(exec_lab sha256sum "$scratch/observer.cjs" | cut -d' ' -f1)"
+          test -z "$(d port "$server" | grep 19229 || true)"
           d exec -d "$server" node24 "$scratch/endpoint.cjs" serve
           for _ in {1..20}; do
             if exec_lab test -f "$scratch/counts"; then break; fi
@@ -543,17 +642,20 @@ jobs:
           {
             echo "### Unclaimed stock 6.0.24 on $ARCH"
             echo
-            echo '| Phase | HTTPS through host 11443 | Internal HTTPS listeners responding | Raw loopback discovery and interface activity |'
-            echo '| --- | --- | --- | --- |'
+            echo '| Phase | HTTPS through host 11443 | Internal HTTPS listeners responding | Running report inputs | Raw loopback discovery and interface activity |'
+            echo '| --- | --- | --- | --- | --- |'
           } >> "$summary"
           failures=0
-          for phase in baseline local port address both alternate reset; do
+          for phase in baseline local both alternate reset; do
             echo "PHASE $phase"
             if [[ "$phase" != baseline ]]; then
               if [[ "$phase" == reset ]]; then
                 exec_lab rm -f "$unit/95-native-lab.conf" "$scratch/environment"
               else
                 probe prepare "$phase"
+                # Only on the unclaimed lab console. The debugger stays on container
+                # loopback behind two offline network namespaces and is never published.
+                exec_lab sh -ec 'echo "NODE_OPTIONS=--inspect=127.0.0.1:19229" >> /run/native-lab/environment'
                 exec_lab sh -ec 'printf "%s\n" "[Service]" "EnvironmentFile=/run/native-lab/environment" > /run/systemd/system/unifi-core.service.d/95-native-lab.conf'
               fi
               exec_lab systemctl daemon-reload
@@ -583,8 +685,22 @@ jobs:
               observation="no measurement"
               failures=$((failures+1))
             fi
+            inputs="off"
+            case "$phase" in
+              local|both|alternate)
+                if ! inputs=$(exec_lab node24 "$scratch/observer.cjs" 2>/dev/null); then
+                  failures=$((failures+1))
+                fi
+                echo "DIAGNOSTIC $phase $inputs"
+                if [[ "$phase" == both && "$inputs" != 'INPUTS ["lan",11443]' ]] ||
+                   [[ "$phase" == alternate && "$inputs" != 'INPUTS ["lan",10443]' ]]; then
+                  echo "::warning::Running report inputs differ from the target in $phase"
+                fi
+                ready || failures=$((failures+1))
+                ;;
+            esac
             echo "HEALTH $phase services-and-host=$ok internal-https=$responding"
-            echo "| $phase | $ok | $responding | \`$observation\` |" >> "$summary"
+            echo "| $phase | $ok | $responding | $inputs | \`$observation\` |" >> "$summary"
             if [[ "$ok" != yes ]]; then failures=$((failures+1)); fi
           done
           compose down --timeout 60
