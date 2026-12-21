@@ -527,7 +527,10 @@ jobs:
           immutable
           exec_lab mkdir -m 700 "$scratch"
           exec_lab touch "$scratch/isolated"
-          d cp endpoint.cjs "$server:$scratch/endpoint.cjs"
+          # Write through the running process's mount namespace. Docker cp cannot
+          # reliably target systemd's private runtime mount.
+          d exec -i "$server" sh -ec 'cat > /run/native-lab/endpoint.cjs' < endpoint.cjs
+          test "$(sha256sum endpoint.cjs | cut -d' ' -f1)" = "$(exec_lab sha256sum "$scratch/endpoint.cjs" | cut -d' ' -f1)"
           probe preflight
           d exec -d "$server" node24 "$scratch/endpoint.cjs" serve
           for _ in {1..20}; do
