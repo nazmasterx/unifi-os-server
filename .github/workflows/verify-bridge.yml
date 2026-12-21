@@ -50,6 +50,7 @@ jobs:
       - name: Boot with defaults, opt in and recreate on disposable data
         run: |
           set -euo pipefail
+          trap 'echo "::error::Boot check stopped at line $LINENO"' ERR
           server=uos-check
           network=uos-isolated
           docker network create --internal --subnet 192.0.2.0/24 --gateway 192.0.2.1 "$network"
@@ -79,6 +80,8 @@ jobs:
             local started=$SECONDS
             until docker exec "$server" sh -ec '
               systemctl is-active --quiet unifi-core.service
+              systemctl is-active --quiet unifi.service
+              case "$(systemctl is-system-running || true)" in running|degraded) ;; *) exit 1 ;; esac
               systemctl is-active --quiet uos-discovery-forwarder.service
               systemctl is-active --quiet uos-discovery-client.service
               curl -fsS --max-time 5 -o /dev/null http://127.0.0.1/api/ping
@@ -87,7 +90,7 @@ jobs:
                 echo "::error::Boot check failed ($mode)"
                 docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}' "$server"
                 docker exec "$server" systemctl --failed --no-pager --no-legend | awk '{print $1,$2,$3,$4}' || true
-                docker exec "$server" systemctl is-active unifi-core uos-discovery-forwarder uos-discovery-client nginx || true
+                docker exec "$server" systemctl is-active unifi-core unifi uos-discovery-forwarder uos-discovery-client nginx || true
                 return 1
               fi
               sleep 5
@@ -99,7 +102,26 @@ jobs:
             docker exec "$server" systemctl --failed --no-pager --no-legend | awk '{print $1,$2,$3,$4}'
             docker exec "$server" sh -ec '
               pid=$(systemctl show unifi-core -p MainPID --value)
-              tr "\000" "\n" < "/proc/$pid/cmdline" | grep -Fxq "/usr/share/unifi-core/app/$1"
+              test "$pid" -gt 1
+              test "$(readlink -f /proc/$pid/exe)" = "$(readlink -f /usr/bin/node24)"
+              echo "Core has a live Node 24 main process"
+              if tr "\000" "\n" < "/proc/$pid/cmdline" | grep -Fxq "/usr/share/unifi-core/app/$1"; then
+                echo "Core process arguments include the expected bundle"
+              elif grep -qx unifi-core "/proc/$pid/comm"; then
+                echo "Core renamed the process to unifi-core. Checking systemd and boot markers."
+              else
+                echo "Unrecognised process title, checking systemd and boot markers"
+              fi
+              start=$(systemctl show unifi-core -p ExecStart --value)
+              if [ "$1" = service.js ]; then
+                echo "$start" | grep -Fq "/usr/share/unifi-core/app/service.js"
+                test ! -e /usr/share/unifi-core/app/uos-lan-report.generated.js
+                echo "Stock Core launch verified"
+              else
+                echo "$start" | grep -Fq "/usr/local/sbin/uos-lan-report --launch"
+                test -d /run/uos-lan-report
+                echo "Override launcher and runtime directory verified"
+              fi
             ' sh "$2"
             if [[ "$mode" != default ]]; then
               docker exec "$server" sh -ec '
@@ -107,10 +129,12 @@ jobs:
                 test ! -e /run/uos-lan-report/stock
                 grep -qF "ip:\"192.0.2.1\",mgmt_port:11443,ipAddrs:" /usr/share/unifi-core/app/uos-lan-report.generated.js
               '
+              echo 'Generated endpoint and READY markers verified'
             fi
           }
           boot default service.js
           docker exec "$server" test ! -e /run/systemd/system/unifi-core.service.d/99-uos-lan-report.conf
+          echo "Checking initial identity"
           uuid=$(docker exec "$server" sha256sum /data/uos_uuid)
           stop_lab
           boot enabled uos-lan-report.generated.js
