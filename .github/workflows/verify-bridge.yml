@@ -34,7 +34,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE"
           git rev-parse HEAD
           docker version --format '{{.Server.Version}}'
-          echo "### Native $ARCH ($CPU) • PR commit `$SOURCE`" >> "$GITHUB_STEP_SUMMARY"
+          printf '### Native %s (%s) • PR commit `%s`\n' "$ARCH" "$CPU" "$SOURCE" >> "$GITHUB_STEP_SUMMARY"
       - name: Build full image and verify Docker, Debian and Node architectures
         run: |
           set -euo pipefail
@@ -174,7 +174,7 @@ jobs:
           for path in persistent var/log data srv var/lib/unifi var/lib/mongodb etc/rabbitmq/ssl; do
             mounts+=(-v "lab-${path//\//-}:/$path")
           done
-          echo "### Native $ARCH boot results" >> "$GITHUB_STEP_SUMMARY"
+          printf '### Native %s boot results\n\n' "$ARCH" >> "$GITHUB_STEP_SUMMARY"
           echo '| Mode | Core report | Discovery replies | Ready |' >> "$GITHUB_STEP_SUMMARY"
           echo '| --- | --- | --- | --- |' >> "$GITHUB_STEP_SUMMARY"
           for mode in default report discovery both recreated rollback; do
@@ -270,7 +270,9 @@ jobs:
             docker rm -v "$server" >/dev/null
           done
           echo "All six boots preserved the disposable identity and original Core bundle."
+          echo >> "$GITHUB_STEP_SUMMARY"
           echo 'Each row passed service health, identity, original Core checksum and both UDP probe formats.' >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
           echo 'The console stayed unregistered. Live Site Manager, Android and hardware adoption are outside this test.' >> "$GITHUB_STEP_SUMMARY"
       - name: Clean up on the disposable runner
         if: always()
