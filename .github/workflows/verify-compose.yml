@@ -180,12 +180,15 @@ jobs:
           server=unifi-os-server
           exec_lab() { d exec "$server" "$@"; }
           web() { client curl --noproxy '*' -kfSs --interface "$1" --max-time 4 -o /dev/null "https://192.0.2.1:$port/"; }
+          # Diagnostic control only, on the private veth inside the isolated Docker
+          # network namespace. Never install any rules on the runner's own network.
+          lab_tc() { sudo ip netns exec uos-server tc "$@"; }
           udp() { client python3 client.py "$1" "$2" "$port"; }
           {
             printf '### Native %s Compose checks\n\n' "$ARCH"
             printf 'Upstream `%s` and PR `%s`\n\n' "$BASE" "$PR"
-            echo '| Phase | HTTPS | Directed UDP | Broadcast UDP | Ready |'
-            echo '| --- | --- | --- | --- | --- |'
+            echo '| Phase | HTTPS | Directed UDP | Broadcast as published | With lab rule | After removal | Ready |'
+            echo '| --- | --- | --- | --- | --- | --- | --- |'
           } >> "$GITHUB_STEP_SUMMARY"
           for phase in original upgrade remap rollback; do
             port=11443
@@ -228,6 +231,8 @@ jobs:
             test "$(udp quiet 192.0.2.2)" = 0/2
             directed=off
             broadcast=off
+            preserved=off
+            restored=off
             if [[ "$phase" == upgrade || "$phase" == remap ]]; then
               test "$(d inspect -f '{{.Config.Image}}' "$server")" = lab/candidate:local
               exec_lab test ! -e /run/uos-lan-report/pending
@@ -246,22 +251,42 @@ jobs:
                 echo "A probe reached the forwarder with the Docker gateway as its source"
                 echo "- $phase observed the bridge gateway as a source during testing." >> "$RUNNER_TEMP/observations"
               fi
+              # On this virtual Ethernet link only, deliver limited broadcasts
+              # to the published host address before Docker handles them. Keep
+              # the original source for BOTH clients. Do not trust the gateway.
+              lab_tc qdisc add dev lab-host clsact
+              lab_tc filter add dev lab-host ingress protocol ip pref 10 flower \
+                ip_proto udp src_ip 192.0.2.0/24 dst_ip 255.255.255.255/32 dst_port 10001 \
+                action pedit ex munge ip dst set 192.0.2.1 pipe \
+                action csum ip4h and udp pipe action skbedit ptype host
+              preserved=$(udp broadcast 192.0.2.2)
+              test "$(udp broadcast 192.0.2.3)" = 0/2
+              echo "Source-preserving control: $preserved. Excluded client quiet."
+              lab_tc -s filter show dev lab-host ingress
+              test "$preserved" = 2/2
               exec_lab rm -f /run/uos-discovery-window
               test "$(udp quiet 192.0.2.2)" = 0/2
+              test "$(udp broadcast 192.0.2.2)" = 0/2
+              echo "Closed window suppressed both directed and broadcast replies"
+              lab_tc qdisc del dev lab-host clsact
               exec_lab touch /run/uos-discovery-window
+              restored=$(udp broadcast 192.0.2.2)
+              test "$(udp broadcast 192.0.2.3)" = 0/2
+              echo "After removing the control: $restored. Excluded client quiet."
+              test "$restored" = "$broadcast"
             else
               test "$(d inspect -f '{{.Config.Image}}' "$server")" = lab/upstream:local
               exec_lab test ! -e /usr/local/sbin/uos-lan-report
               exec_lab test ! -e /usr/share/unifi-core/app/uos-lan-report.generated.js
               exec_lab test ! -e /run/systemd/system/unifi-core.service.d/99-uos-lan-report.conf
             fi
-            echo "| $phase | $port | $directed | $broadcast | ${elapsed}s |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| $phase | $port | $directed | $broadcast | $preserved | $restored | ${elapsed}s |" >> "$GITHUB_STEP_SUMMARY"
             compose down --timeout 60
           done
           {
             echo
             echo 'All phases retained the UUID, console certificate, original Core checksum and inform address.'
-            echo 'The client used the published ports. Broadcast is observational because Docker can translate the source IP. A reply to an excluded client always fails the job.'
+            echo 'The same published ports, client addresses and single-client allowlist were used throughout each comparison. Normal broadcast counts are observations. The lab rule changes only the destination of incoming UDP 10001 limited broadcasts on a disposable virtual link. It is outside the image. The allowed client must receive both replies with the rule and neither with the window closed. A reply to the excluded client always fails the job.'
             echo
             if [[ -s "$RUNNER_TEMP/observations" ]]; then cat "$RUNNER_TEMP/observations"; fi
             echo
