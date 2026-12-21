@@ -62,6 +62,45 @@ jobs:
             docker stop --time 60 "$server" >/dev/null
             docker rm -v "$server" >/dev/null
           }
+          inspect_discovery() {
+            docker exec "$server" sh -ec '
+              echo "UDP listeners"
+              ss -uln | grep -E ":(10001|10002) "
+              echo "Default route count"
+              ip -4 route show default | wc -l
+              pid=$(systemctl show uos-discovery-forwarder -p MainPID --value)
+              tr "\000" "\n" < "/proc/$pid/environ" | grep -E "^UOS_(MANAGEMENT_IP|DISCOVERY_CIDRS|MANAGEMENT_PORT)=" | sort
+              curl --max-time 3 -s -o /dev/null -w "Discovery client HTTP %{http_code}\n" http://host.docker.internal:11002/ || true
+            '
+            # Record the field layout only. Do not print device identifiers.
+            docker exec -i "$server" perl - <<'PERL'
+          use strict;
+          use warnings;
+          use IO::Socket::INET;
+          use IO::Select;
+          for my $q (qw(01000000 02080000)) {
+              my $s=IO::Socket::INET->new(LocalAddr=>'127.0.0.1', LocalPort=>0,
+                  Proto=>'udp', Broadcast=>1) or die "loopback socket";
+              $s->send(pack("H*", $q), 0, sockaddr_in(10001, inet_aton('127.255.255.255')));
+              if (!IO::Select->new($s)->can_read(2)) { print "Loopback $q no reply\n"; next; }
+              my $peer=$s->recv(my $p, 65535);
+              my ($port, $addr)=sockaddr_in($peer);
+              printf "Loopback %s bytes=%d sourcePort=%d local=%d header=%s\n",
+                  $q,length($p),$port,unpack('C',$addr)==127?1:0,unpack("H4",$p);
+              my @fields;
+              for(my $i=4;$i+3<=length($p);){
+                  my ($tag,$size)=unpack('Cn',substr($p,$i,3));$i+=3;
+                  my $value=substr($p,$i,$size);
+                  my $note="";
+                  $note=" UOSSERVER" if $value eq "UOSSERVER";
+                  $note=" ports=".join(",",unpack("nn",$value)) if $tag==15 && $size==4;
+                  push @fields,sprintf("%02x/%d%s",$tag,$size,$note);
+                  $i+=$size;
+              }
+              print "Layout ",join(" ",@fields),"\n";
+          }
+          PERL
+          }
           boot() {
             local mode=$1 alias=host-gateway
             local opts=()
@@ -77,6 +116,15 @@ jobs:
               -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run:exec --tmpfs /run/lock \
               --tmpfs /tmp:exec --tmpfs /var/lib/journal --tmpfs /var/opt/unifi/tmp:size=64m \
               "${mounts[@]}" "${opts[@]}" "$IMAGE"
+            if [[ "$mode" = recreated ]]; then
+              # Simulate a LAN route using an unassigned next hop on the isolated
+              # bridge. The disposable VM and its own routes stay unchanged.
+              docker exec "$server" sh -ec '
+                if ! ip -4 route show default | grep -q .; then
+                  ip route add default via 192.0.2.254 dev eth0
+                fi
+              '
+            fi
             local started=$SECONDS
             until docker exec "$server" sh -ec '
               systemctl is-active --quiet unifi-core.service
@@ -138,16 +186,18 @@ jobs:
           uuid=$(docker exec "$server" sha256sum /data/uos_uuid)
           stop_lab
           boot enabled uos-lan-report.generated.js
+          inspect_discovery
           docker exec "$server" touch /run/uos-discovery-window
           stop_lab
           boot recreated uos-lan-report.generated.js
+          inspect_discovery
           test "$(docker exec "$server" sha256sum /data/uos_uuid)" = "$uuid"
           docker exec "$server" test ! -e /run/uos-discovery-window
           echo "Disposable identity persisted and discovery window closed on recreation"
       - name: Check live discovery on the private bridge
         run: |
           set -euo pipefail
-          python3 - <<'PY'
+          python3 -u - <<'PY'
           import socket, struct, subprocess, time
           def marker(mode):
               subprocess.run(["docker", "exec", "uos-check", mode,
@@ -191,12 +241,12 @@ jobs:
           marker("touch")
           try:
               for query, header in [("01000000", "0100"), ("02080000", "0209")]:
-                  for attempt in range(12):
+                  for attempt in range(5):
                       try:
                           probe(query, header, True)
                           break
                       except socket.timeout:
-                          if attempt == 11:
+                          if attempt == 4:
                               raise SystemExit("No compatible reply from the fresh console for " + query)
                           time.sleep(2)
           finally:
