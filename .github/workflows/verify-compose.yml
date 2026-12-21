@@ -1,0 +1,277 @@
+name: Isolated Compose upgrade and published ports
+on:
+  push:
+    branches: [ci/verify-bridge-248]
+    paths: [.github/workflows/verify-compose.yml]
+
+permissions: {}
+jobs:
+  compose:
+    name: Compose on native ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04, cpu: x86_64 }
+          - { arch: arm64, runner: ubuntu-24.04-arm, cpu: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 22
+    env:
+      BASE: ab198547154ddb38377acc3c7762997b04f48db2
+      PR: fbd7eecf847b48f027efddcf0c65f0f7927ab986
+      ARCH: ${{ matrix.arch }}
+      CPU: ${{ matrix.cpu }}
+    steps:
+      - name: Build the upstream and PR Dockerfiles from pinned public revisions
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          fetch_build() {
+            local name=$1 repo=$2 revision=$3
+            git init -q "$name"
+            git -C "$name" fetch --quiet --no-tags --depth=1 "https://github.com/$repo.git" "$revision"
+            git -C "$name" checkout --quiet --detach FETCH_HEAD
+            test "$(git -C "$name" rev-parse HEAD)" = "$revision"
+            echo "$name at $revision on $CPU"
+            docker build --pull --network=none --platform "linux/$ARCH" -t "lab/$name:local" "$name"
+            test "$(docker image inspect "lab/$name:local" -f '{{.Architecture}}')" = "$ARCH"
+          }
+          fetch_build upstream lemker/unifi-os-server "$BASE"
+          fetch_build candidate "$GITHUB_REPOSITORY" "$PR"
+          cmp upstream/docker-compose.yaml candidate/docker-compose.yaml
+          cmp <(grep '^FROM ' upstream/Dockerfile) <(grep '^FROM ' candidate/Dockerfile)
+          test "$(docker image inspect lab/upstream:local -f '{{.Id}}')" != "$(docker image inspect lab/candidate:local -f '{{.Id}}')"
+          docker compose version
+          docker compose -f upstream/docker-compose.yaml config --format json > template.json
+          df -h .
+      - name: Prepare the client and disposable Compose projects
+        run: |
+          set -euo pipefail
+          cat > configure.py <<'PY'
+          import json, pathlib, sys
+
+          phase, data = sys.argv[1:]
+          new = phase in ("upgrade", "remap")
+          port = 10443 if phase == "remap" else 11443
+          s = json.loads(pathlib.Path("template.json").read_text())["services"]["unifi-os-server"]
+          assert s["image"] == "ghcr.io/lemker/unifi-os-server:latest"
+          s["image"] = "lab/candidate:local" if new else "lab/upstream:local"
+          s["restart"] = "no"
+          s.pop("networks", None)
+          s["environment"]["UOS_SYSTEM_IP"] = "192.0.2.1"
+          assert s["container_name"] == "unifi-os-server"
+          for volume in s["volumes"]:
+              assert volume["type"] == "bind"
+              if volume["target"] == "/sys/fs/cgroup":
+                  assert volume["source"] == "/sys/fs/cgroup"
+                  continue
+              assert volume["source"].startswith("/path/to/unifi-os-server/")
+              volume["source"] = str(pathlib.Path(data) / pathlib.Path(volume["source"]).name)
+          ports = {(p["target"], p["protocol"]):int(p["published"]) for p in s["ports"]}
+          assert ports[443,"tcp"] == 11443 and ports[10002,"udp"] == 10001 and ports[8080,"tcp"] == 8080
+          # Retain the documented UDP mapping and bind HTTPS only to the private LAN.
+          s["ports"] = [f"192.0.2.1:{port}:443/tcp", "10001:10002/udp", "192.0.2.1:8080:8080/tcp"]
+          if new:
+              s["extra_hosts"] = {"host.docker.internal":"127.0.0.1","host.containers.internal":"host-gateway"}
+              s["environment"].update(UOS_MANAGEMENT_IP="192.0.2.1", UOS_MANAGEMENT_PORT=str(port),
+                                      UOS_DISCOVERY_CIDRS="192.0.2.2/32", UOS_CLOUD_REPORT_OVERRIDE="true")
+          pathlib.Path("lab.json").write_text(json.dumps({"services":{"unifi-os-server":s}}))
+          PY
+
+          cat > client.py <<'PY'
+          import socket, struct, sys, time
+
+          mode, source, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          host = "192.0.2.1"
+          broadcast = mode == "broadcast"
+          target = "255.255.255.255" if broadcast else host
+          queries = (("01000000","0100"), ("02080000","0209"))
+
+          def probe(q, h):
+              with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                  s.bind((source, 0))
+                  s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                  s.settimeout(1.5)
+                  s.sendto(bytes.fromhex(q), (target,10001))
+                  try:
+                      p, peer = s.recvfrom(65535)
+                  except socket.timeout:
+                      return False
+              assert mode != "quiet", "Unexpected response to a closed or untrusted client"
+              assert peer == (host,10001), "Unexpected published source address or port"
+              assert p[:2] == bytes.fromhex(h) and int.from_bytes(p[2:4],"big")==len(p)-4
+              fields, pos = {}, 4
+              while pos < len(p):
+                  tag, size = struct.unpack_from("!BH",p,pos)
+                  pos += 3
+                  assert pos+size <= len(p)
+                  fields.setdefault(tag,[]).append(p[pos:pos+size])
+                  pos += size
+              assert b"UOSSERVER" in fields.get(12,[])+fields.get(21,[])
+              assert len(fields[1])==1 and len(fields[1][0])==6
+              for tag in (2,47):
+                  assert fields[tag]==[fields[1][0]+socket.inet_aton(host)]
+              assert fields[15]==[struct.pack("!HH",1,port)]
+              return True
+
+          results=[]
+          for query, header in queries:
+              for attempt in range(4 if mode=="allowed" else 1):
+                  ok=probe(query,header)
+                  if ok: break
+                  if mode=="allowed": time.sleep(1)
+              if mode=="allowed": assert ok, "No reply over the published UDP port"
+              results.append(ok)
+          if broadcast and source=="192.0.2.3":
+              assert not any(results), "Excluded broadcast sender received a reply"
+          print(f"{sum(results)}/2")
+          PY
+          python3 -m py_compile configure.py client.py
+          for mode in original upgrade remap rollback; do
+            python3 configure.py "$mode" "$RUNNER_TEMP/compose-data"
+            docker compose -p bridge-test -f lab.json config --quiet
+          done
+      - name: Check upstream, upgrade, changed port and rollback on one disposable data set
+        run: |
+          set -euo pipefail
+          trap 'echo "::error::Compose test stopped at line $LINENO"' ERR
+          lab="$RUNNER_TEMP/uos-engine"
+          data="$RUNNER_TEMP/compose-data"
+          mkdir -p "$lab" "$data"
+          sock="unix://$lab/docker.sock"
+          # This daemon and the simulated LAN client have only a veth link between
+          # them. Neither namespace has a default route or a physical uplink.
+          sudo ip netns add uos-server
+          sudo ip netns add uos-client
+          sudo ip link add lab-host netns uos-server type veth peer name lab-client netns uos-client
+          sudo ip -n uos-server addr add 192.0.2.1/24 dev lab-host
+          sudo ip -n uos-client addr add 192.0.2.2/24 dev lab-client
+          sudo ip -n uos-client addr add 192.0.2.3/24 dev lab-client
+          sudo ip -n uos-server link set lab-host up
+          sudo ip -n uos-client link set lab-client up
+          for ns in uos-server uos-client; do
+            sudo ip -n "$ns" link set lo up
+            test -z "$(sudo ip -n "$ns" route show default)"
+          done
+          printf '{}\n' > "$lab/daemon.json"
+          sudo ip netns exec uos-server dockerd --config-file "$lab/daemon.json" \
+            --host "$sock" --exec-root "$lab/exec" --data-root "$lab/data" \
+            --pidfile "$lab/docker.pid" --log-level warn > "$lab/daemon.log" 2>&1 &
+          d() { sudo env DOCKER_HOST="$sock" docker "$@"; }
+          client() { sudo ip netns exec uos-client "$@"; }
+          compose() { d compose -p bridge-test -f lab.json "$@"; }
+          for try in {1..45}; do
+            if d info >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          if ! d info >/dev/null 2>&1; then
+            tail -n 12 "$lab/daemon.log"
+            exit 1
+          fi
+          test "$(d info --format '{{.DockerRootDir}}')" = "$lab/data"
+          test -z "$(sudo ip -n uos-server route show default)"
+          echo "Transferring both images through the local Unix socket"
+          docker image save lab/upstream:local lab/candidate:local | d image load
+          server=unifi-os-server
+          exec_lab() { d exec "$server" "$@"; }
+          web() { client curl --noproxy '*' -kfSs --interface "$1" --max-time 4 -o /dev/null "https://192.0.2.1:$port/"; }
+          udp() { client python3 client.py "$1" "$2" "$port"; }
+          {
+            printf '### Native %s Compose checks\n\n' "$ARCH"
+            printf 'Upstream `%s` and PR `%s`\n\n' "$BASE" "$PR"
+            echo '| Phase | HTTPS | Directed UDP | Broadcast UDP | Ready |'
+            echo '| --- | --- | --- | --- | --- |'
+          } >> "$GITHUB_STEP_SUMMARY"
+          for phase in original upgrade remap rollback; do
+            port=11443
+            if [[ "$phase" == remap ]]; then port=10443; fi
+            echo "Starting $phase on native $ARCH"
+            python3 configure.py "$phase" "$data"
+            compose up -d --pull never --force-recreate
+            started=$SECONDS
+            until exec_lab sh -ec '
+              systemctl is-system-running --quiet
+              for service in unifi-core unifi uos-discovery-forwarder uos-discovery-client; do
+                systemctl is-active --quiet "$service"
+              done
+              curl -fsS --max-time 3 -o /dev/null http://127.0.0.1/api/ping
+            ' >/dev/null 2>&1 && web 192.0.2.2 2>/dev/null; do
+              if (( SECONDS-started > 210 )) || [[ "$(d inspect -f '{{.State.Running}}' "$server")" != true ]]; then
+                d inspect -f '{{.State.Status}} exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}' "$server"
+                exec_lab systemctl --failed --no-pager --no-legend | awk '{print $1,$2,$3,$4}' || true
+                web 192.0.2.2 || true
+                exit 1
+              fi
+              sleep 4
+            done
+            elapsed=$((SECONDS-started))
+            echo "Published HTTPS and service checks passed after ${elapsed}s"
+            test -z "$(sudo ip -n uos-server route show default)"
+            web 192.0.2.3
+            exec_lab test -s /data/uos_uuid
+            exec_lab grep -Fxq 'system_ip=192.0.2.1' /data/unifi/data/system.properties
+            exec_lab test ! -e /run/uos-discovery-window
+            if [[ "$phase" == original ]]; then
+              uuid=$(exec_lab sha256sum /data/uos_uuid)
+              cert=$(exec_lab sha256sum /data/unifi-core/config/unifi-core.crt)
+              bundle=$(exec_lab sha256sum /usr/share/unifi-core/app/service.js)
+            fi
+            test "$(exec_lab sha256sum /data/uos_uuid)" = "$uuid"
+            test "$(exec_lab sha256sum /data/unifi-core/config/unifi-core.crt)" = "$cert"
+            test "$(exec_lab sha256sum /usr/share/unifi-core/app/service.js)" = "$bundle"
+            echo "Console identity, certificate, stock bundle and inform address preserved"
+            test "$(udp quiet 192.0.2.2)" = 0/2
+            directed=off
+            broadcast=off
+            if [[ "$phase" == upgrade || "$phase" == remap ]]; then
+              test "$(d inspect -f '{{.Config.Image}}' "$server")" = lab/candidate:local
+              exec_lab test ! -e /run/uos-lan-report/pending
+              exec_lab test ! -e /run/uos-lan-report/stock
+              exec_lab grep -Fq "ip:\"192.0.2.1\",mgmt_port:$port,ipAddrs:" /usr/share/unifi-core/app/uos-lan-report.generated.js
+              exec_lab touch /run/uos-discovery-window
+              directed=$(udp allowed 192.0.2.2)
+              test "$directed" = 2/2
+              test "$(udp quiet 192.0.2.3)" = 0/2
+              echo "Both directed probes passed via UDP 10001 to 10002. Excluded client quiet."
+              broadcast=$(udp broadcast 192.0.2.2)
+              test "$(udp broadcast 192.0.2.3)" = 0/2
+              echo "Allowed limited broadcast replies: $broadcast. Excluded client quiet."
+              gateway=$(d inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' "$server")
+              if exec_lab journalctl -u uos-discovery-forwarder -o cat --no-pager | grep -F "Forwarded discovery from $gateway:" >/dev/null; then
+                echo "A probe reached the forwarder with the Docker gateway as its source"
+                echo "- $phase observed the bridge gateway as a source during testing." >> "$RUNNER_TEMP/observations"
+              fi
+              exec_lab rm -f /run/uos-discovery-window
+              test "$(udp quiet 192.0.2.2)" = 0/2
+              exec_lab touch /run/uos-discovery-window
+            else
+              test "$(d inspect -f '{{.Config.Image}}' "$server")" = lab/upstream:local
+              exec_lab test ! -e /usr/local/sbin/uos-lan-report
+              exec_lab test ! -e /usr/share/unifi-core/app/uos-lan-report.generated.js
+              exec_lab test ! -e /run/systemd/system/unifi-core.service.d/99-uos-lan-report.conf
+            fi
+            echo "| $phase | $port | $directed | $broadcast | ${elapsed}s |" >> "$GITHUB_STEP_SUMMARY"
+            compose down --timeout 60
+          done
+          {
+            echo
+            echo 'All phases retained the UUID, console certificate, original Core checksum and inform address.'
+            echo 'The client used the published ports. Broadcast is observational because Docker can translate the source IP. A reply to an excluded client always fails the job.'
+            echo
+            if [[ -s "$RUNNER_TEMP/observations" ]]; then cat "$RUNNER_TEMP/observations"; fi
+            echo
+            echo 'This test uses the same UniFi OS version in two images. It does not register a site or adopt hardware.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Stop the isolated lab
+        if: always()
+        run: |
+          lab="$RUNNER_TEMP/uos-engine"
+          if [[ -S "$lab/docker.sock" ]]; then
+            sudo docker -H "unix://$lab/docker.sock" rm -f unifi-os-server >/dev/null 2>&1 || true
+          fi
+          if [[ -s "$lab/docker.pid" ]]; then
+            pid=$(sudo cat "$lab/docker.pid")
+            if sudo ip netns pids uos-server | grep -Fxq "$pid"; then sudo kill -TERM "$pid" || true; fi
+          fi
+          sudo ip netns del uos-client || true
+          sudo ip netns del uos-server || true
