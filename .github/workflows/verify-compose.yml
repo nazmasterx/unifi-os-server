@@ -51,7 +51,7 @@ jobs:
           import json, pathlib, sys
 
           phase, data = sys.argv[1:]
-          new = phase in ("upgrade", "remap")
+          new = phase in ("gateway", "upgrade", "remap")
           port = 10443 if phase == "remap" else 11443
           s = json.loads(pathlib.Path("template.json").read_text())["services"]["unifi-os-server"]
           assert s["image"] == "ghcr.io/lemker/unifi-os-server:latest"
@@ -72,7 +72,8 @@ jobs:
           # Retain the documented UDP mapping and bind HTTPS only to the private LAN.
           s["ports"] = [f"192.0.2.1:{port}:443/tcp", "10001:10002/udp", "192.0.2.1:8080:8080/tcp"]
           if new:
-              s["extra_hosts"] = {"host.docker.internal":"127.0.0.1","host.containers.internal":"host-gateway"}
+              alias = "host-gateway" if phase == "gateway" else "127.0.0.1"
+              s["extra_hosts"] = {"host.docker.internal":alias,"host.containers.internal":"host-gateway"}
               s["environment"].update(UOS_MANAGEMENT_IP="192.0.2.1", UOS_MANAGEMENT_PORT=str(port),
                                       UOS_DISCOVERY_CIDRS="192.0.2.2/32", UOS_CLOUD_REPORT_OVERRIDE="true")
           pathlib.Path("lab.json").write_text(json.dumps({"services":{"unifi-os-server":s}}))
@@ -127,7 +128,7 @@ jobs:
           print(f"{sum(results)}/2")
           PY
           python3 -m py_compile configure.py client.py
-          for mode in original upgrade remap rollback; do
+          for mode in original gateway upgrade remap rollback; do
             python3 configure.py "$mode" "$RUNNER_TEMP/compose-data"
             docker compose -p bridge-test -f lab.json config --quiet
           done
@@ -190,7 +191,7 @@ jobs:
             echo '| Phase | HTTPS | Directed UDP | Broadcast as published | With lab rule | After removal | Ready |'
             echo '| --- | --- | --- | --- | --- | --- | --- |'
           } >> "$GITHUB_STEP_SUMMARY"
-          for phase in original upgrade remap rollback; do
+          for phase in original gateway upgrade remap rollback; do
             port=11443
             if [[ "$phase" == remap ]]; then port=10443; fi
             echo "Starting $phase on native $ARCH"
@@ -233,12 +234,29 @@ jobs:
             broadcast=off
             preserved=off
             restored=off
-            if [[ "$phase" == upgrade || "$phase" == remap ]]; then
+            if [[ "$phase" == gateway || "$phase" == upgrade || "$phase" == remap ]]; then
               test "$(d inspect -f '{{.Config.Image}}' "$server")" = lab/candidate:local
               exec_lab test ! -e /run/uos-lan-report/pending
               exec_lab test ! -e /run/uos-lan-report/stock
               exec_lab grep -Fq "ip:\"192.0.2.1\",mgmt_port:$port,ipAddrs:" /usr/share/unifi-core/app/uos-lan-report.generated.js
+              # Only vary the Core discovery host alias between gateway and upgrade.
+              code=$(exec_lab curl -s -o /dev/null --noproxy '*' --max-time 3 -w '%{http_code}' http://host.docker.internal:11002/ || true)
+              echo "Discovery client root HTTP status in $phase = $code"
+              echo "- $phase returned HTTP \`$code\` for the discovery client root (000 means no HTTP response)." >> "$RUNNER_TEMP/observations"
               exec_lab touch /run/uos-discovery-window
+            fi
+            if [[ "$phase" == gateway ]]; then
+              # Record what happens without the loopback workaround. Firmware can vary.
+              directed=$(udp observe 192.0.2.2)
+              test "$(udp quiet 192.0.2.3)" = 0/2
+              sleep 3
+              repeat=$(udp observe 192.0.2.2)
+              echo "Directed discovery with host-gateway: $directed and $repeat. Excluded client quiet."
+              echo "- With host-gateway, the second directed check returned $repeat." >> "$RUNNER_TEMP/observations"
+              broadcast=skipped
+              preserved=skipped
+              restored=skipped
+            elif [[ "$phase" == upgrade || "$phase" == remap ]]; then
               directed=$(udp allowed 192.0.2.2)
               test "$directed" = 2/2
               test "$(udp quiet 192.0.2.3)" = 0/2
@@ -274,6 +292,35 @@ jobs:
               test "$(udp broadcast 192.0.2.3)" = 0/2
               echo "After removing the control: $restored. Excluded client quiet."
               test "$restored" = "$broadcast"
+              if [[ "$phase" == upgrade ]]; then
+                # Simulate an incomplete previous launch. No crash or bundle edit.
+                # Verify systemd actually starts a different process using the stock path.
+                previous=$(exec_lab systemctl show unifi-core -p MainPID --value)
+                generated=/usr/share/unifi-core/app/uos-lan-report.generated.js
+                inode=$(exec_lab stat -c %i "$generated")
+                exec_lab touch /run/uos-lan-report/pending
+                exec_lab systemctl restart unifi-core
+                active=$(exec_lab systemctl show unifi-core -p MainPID --value)
+                test "$active" -gt 1
+                test "$active" != "$previous"
+                exec_lab systemctl is-active --quiet unifi-core
+                exec_lab test -f /run/uos-lan-report/stock
+                exec_lab test ! -e /run/uos-lan-report/pending
+                test "$(exec_lab stat -c %i "$generated")" = "$inode"
+                test "$(exec_lab sha256sum /usr/share/unifi-core/app/service.js)" = "$bundle"
+                for attempt in {1..24}; do
+                  if exec_lab curl -fsS --max-time 3 -o /dev/null http://127.0.0.1/api/ping 2>/dev/null && web 192.0.2.2 2>/dev/null; then break; fi
+                  sleep 2
+                done
+                exec_lab curl -fsS --max-time 3 -o /dev/null http://127.0.0.1/api/ping
+                web 192.0.2.2
+                test "$(exec_lab systemctl show unifi-core -p MainPID --value)" = "$active"
+                echo "Simulated pending marker, real Core restart, stock fallback, ping and published HTTPS passed"
+                echo '- With a simulated pending marker, a real systemd restart selected stock Core. The new PID stayed active, the original checksum and generated inode were unchanged, and ping and published HTTPS passed.' >> "$RUNNER_TEMP/observations"
+              else
+                echo "Report override active again after recreation on port $port"
+                echo '- Recreation at 10443 cleared the fallback marker and regenerated the report for that port.' >> "$RUNNER_TEMP/observations"
+              fi
             else
               test "$(d inspect -f '{{.Config.Image}}' "$server")" = lab/upstream:local
               exec_lab test ! -e /usr/local/sbin/uos-lan-report
@@ -286,7 +333,7 @@ jobs:
           {
             echo
             echo 'All phases retained the UUID, console certificate, original Core checksum and inform address.'
-            echo 'The same published ports, client addresses and single-client allowlist were used throughout each comparison. Normal broadcast counts are observations. The lab rule changes only the destination of incoming UDP 10001 limited broadcasts on a disposable virtual link. It is outside the image. The allowed client must receive both replies with the rule and neither with the window closed. A reply to the excluded client always fails the job.'
+            echo 'Gateway uses host.docker.internal at host-gateway. Upgrade and remap use 127.0.0.1. The client addresses and single-client allowlist stayed fixed. Normal broadcast counts are observations. The lab rule changes only the destination of incoming UDP 10001 limited broadcasts on a disposable virtual link. It is outside the image. The allowed client must receive both replies with the rule and neither with the window closed. A reply to the excluded client always fails the job.'
             echo
             if [[ -s "$RUNNER_TEMP/observations" ]]; then cat "$RUNNER_TEMP/observations"; fi
             echo
