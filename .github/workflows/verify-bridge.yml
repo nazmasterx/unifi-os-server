@@ -1,0 +1,186 @@
+name: Isolated bridge image test
+on:
+  push:
+    branches: [ci/verify-bridge-248]
+    paths: [.github/workflows/verify-bridge.yml]
+
+permissions: {}
+jobs:
+  boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      SOURCE: 487be7eb035146ecd0c2979a1a85c360010682be
+      IMAGE: uos-lab:pr248
+    steps:
+      - name: Fetch the exact public PR revision
+        run: |
+          set -euo pipefail
+          git init --quiet
+          git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$SOURCE"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          git rev-parse HEAD
+          docker version --format '{{.Server.Version}}'
+          df -h .
+      - name: Build the full amd64 Dockerfile locally without publishing
+        run: |
+          set -euo pipefail
+          docker build --network=none --platform linux/amd64 --pull -t "$IMAGE" .
+          docker image inspect --format '{{.Id}} {{.Architecture}} {{.Size}}' "$IMAGE"
+      - name: Validate packaging and use the real Core bundle offline
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --entrypoint /bin/sh \
+            -e UOS_MANAGEMENT_IP=192.0.2.1 -e UOS_MANAGEMENT_PORT=11443 "$IMAGE" -ec '
+              bash -n /root/uos-entrypoint.sh
+              perl -c /usr/local/sbin/uos-discovery-forwarder
+              sh -n /usr/local/sbin/uos-lan-report
+              sh /usr/local/sbin/uos-lan-report --configure
+              dir=/usr/share/unifi-core/app
+              original=$(sha256sum "$dir/service.js")
+              copy=$(sh /usr/local/sbin/uos-lan-report --launch /bin/echo)
+              test "$copy" = "$dir/uos-lan-report.generated.js"
+              grep -qF "ip:\"192.0.2.1\",mgmt_port:11443,ipAddrs:" "$copy"
+              test "$original" = "$(sha256sum "$dir/service.js")"
+              fallback=$(sh /usr/local/sbin/uos-lan-report --launch /bin/echo)
+              test "$fallback" = "$dir/service.js"
+              echo "Core report copy, preserved source and pending-start fallback passed"
+          '
+      - name: Boot with defaults, opt in and recreate on disposable data
+        run: |
+          set -euo pipefail
+          server=uos-check
+          network=uos-isolated
+          docker network create --internal --subnet 192.0.2.0/24 --gateway 192.0.2.1 "$network"
+          mounts=()
+          for path in persistent var/log data srv var/lib/unifi var/lib/mongodb etc/rabbitmq/ssl; do
+            mounts+=(-v "lab-${path//\//-}:/$path")
+          done
+          stop_lab() {
+            docker stop --time 60 "$server" >/dev/null
+            docker rm -v "$server" >/dev/null
+          }
+          boot() {
+            local mode=$1 alias=host-gateway
+            local opts=()
+            if [[ "$mode" != default ]]; then
+              alias=127.0.0.1
+              opts=(-e UOS_MANAGEMENT_IP=192.0.2.1 -e UOS_MANAGEMENT_PORT=11443
+                    -e UOS_DISCOVERY_CIDRS=192.0.2.1/32 -e UOS_CLOUD_REPORT_OVERRIDE=true)
+            fi
+            echo "Boot $mode"
+            docker run -d --name "$server" --network "$network" --ip 192.0.2.10 \
+              --cgroupns host --cap-add NET_ADMIN --cap-add NET_RAW --pids-limit 65536 \
+              --add-host "host.docker.internal:$alias" --add-host host.containers.internal:host-gateway \
+              -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run:exec --tmpfs /run/lock \
+              --tmpfs /tmp:exec --tmpfs /var/lib/journal --tmpfs /var/opt/unifi/tmp:size=64m \
+              "${mounts[@]}" "${opts[@]}" "$IMAGE"
+            local started=$SECONDS
+            until docker exec "$server" sh -ec '
+              systemctl is-active --quiet unifi-core.service
+              systemctl is-active --quiet uos-discovery-forwarder.service
+              systemctl is-active --quiet uos-discovery-client.service
+              curl -fsS --max-time 5 -o /dev/null http://127.0.0.1/api/ping
+            ' >/dev/null 2>&1 && curl -fkSs --max-time 5 -o /dev/null https://192.0.2.10/ 2>/dev/null; do
+              if [[ "$(docker inspect -f '{{.State.Running}}' "$server")" != true ]] || (( SECONDS - started > 260 )); then
+                echo "::error::Boot check failed ($mode)"
+                docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}' "$server"
+                docker exec "$server" systemctl --failed --no-pager --no-legend | awk '{print $1,$2,$3,$4}' || true
+                docker exec "$server" systemctl is-active unifi-core uos-discovery-forwarder uos-discovery-client nginx || true
+                return 1
+              fi
+              sleep 5
+            done
+            echo "Core, discovery services, ping and HTTPS ready after $((SECONDS-started)) seconds"
+            echo "Systemd state and Network service"
+            docker exec "$server" systemctl is-system-running || true
+            docker exec "$server" systemctl is-active unifi.service || true
+            docker exec "$server" systemctl --failed --no-pager --no-legend | awk '{print $1,$2,$3,$4}'
+            docker exec "$server" sh -ec '
+              pid=$(systemctl show unifi-core -p MainPID --value)
+              tr "\000" "\n" < "/proc/$pid/cmdline" | grep -Fxq "/usr/share/unifi-core/app/$1"
+            ' sh "$2"
+            if [[ "$mode" != default ]]; then
+              docker exec "$server" sh -ec '
+                test ! -e /run/uos-lan-report/pending
+                test ! -e /run/uos-lan-report/stock
+                grep -qF "ip:\"192.0.2.1\",mgmt_port:11443,ipAddrs:" /usr/share/unifi-core/app/uos-lan-report.generated.js
+              '
+            fi
+          }
+          boot default service.js
+          docker exec "$server" test ! -e /run/systemd/system/unifi-core.service.d/99-uos-lan-report.conf
+          uuid=$(docker exec "$server" sha256sum /data/uos_uuid)
+          stop_lab
+          boot enabled uos-lan-report.generated.js
+          docker exec "$server" touch /run/uos-discovery-window
+          stop_lab
+          boot recreated uos-lan-report.generated.js
+          test "$(docker exec "$server" sha256sum /data/uos_uuid)" = "$uuid"
+          docker exec "$server" test ! -e /run/uos-discovery-window
+          echo "Disposable identity persisted and discovery window closed on recreation"
+      - name: Check live discovery on the private bridge
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import socket, struct, subprocess, time
+          def marker(mode):
+              subprocess.run(["docker", "exec", "uos-check", mode,
+                              "/run/uos-discovery-window"], check=True)
+
+          def probe(query, header, opened):
+              with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                  s.settimeout(1.5)
+                  s.bind(("192.0.2.1", 0))
+                  s.connect(("192.0.2.10", 10002))
+                  s.send(bytes.fromhex(query))
+                  try:
+                      packet = s.recv(65535)
+                  except socket.timeout:
+                      if not opened:
+                          print(query, "silent with window closed")
+                          return
+                      raise
+                  assert opened, "unexpected console reply"
+                  assert packet[:2] == bytes.fromhex(header)
+                  assert len(packet) - 4 == struct.unpack_from("!H", packet, 2)[0]
+                  offset, addresses, ports, model = 4, [], [], False
+                  while offset < len(packet):
+                      tag, size = struct.unpack_from("!BH", packet, offset)
+                      offset += 3
+                      value = packet[offset:offset + size]
+                      assert len(value) == size
+                      offset += size
+                      if tag in (2, 47):
+                          assert size == 10
+                          addresses.append(socket.inet_ntoa(value[6:]))
+                      elif tag == 15:
+                          ports.append(struct.unpack("!HH", value))
+                      elif tag in (12, 21) and value == b"UOSSERVER":
+                          model = True
+                  assert model and addresses and set(addresses) == {"192.0.2.1"}
+                  assert ports == [(1, 11443)]
+                  print(query, "correct console address and port,", len(addresses), "IPv4 fields")
+
+          probe("01000000", "0100", False)
+          marker("touch")
+          try:
+              for query, header in [("01000000", "0100"), ("02080000", "0209")]:
+                  for attempt in range(12):
+                      try:
+                          probe(query, header, True)
+                          break
+                      except socket.timeout:
+                          if attempt == 11:
+                              raise SystemExit("No compatible reply from the fresh console for " + query)
+                          time.sleep(2)
+          finally:
+              marker("rm")
+          probe("02080000", "0209", False)
+          PY
+      - name: Remove the disposable test container
+        if: always()
+        run: |
+          docker rm -fv uos-check || true
+          docker network rm uos-isolated || true
