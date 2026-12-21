@@ -154,14 +154,19 @@ jobs:
             test -z "$(sudo ip -n "$ns" route show default)"
           done
           printf '{}\n' > "$lab/daemon.json"
-          sudo ip netns exec uos-server dockerd --config-file "$lab/daemon.json" \
-            --host "$sock" --exec-root "$lab/exec" --data-root "$lab/data" \
+          # Enter only the network namespace. ip netns exec remounts sysfs
+          # and hides the cgroup mount required by the Docker daemon.
+          sudo nsenter --net=/run/netns/uos-server -- test -e /sys/fs/cgroup/cgroup.controllers
+          sudo nsenter --net=/run/netns/uos-server -- dockerd --config-file "$lab/daemon.json" \
+            --host "$sock" --exec-root /run/uos-lab --data-root "$lab/data" \
             --pidfile "$lab/docker.pid" --log-level warn > "$lab/daemon.log" 2>&1 &
+          engine=$!
           d() { sudo env DOCKER_HOST="$sock" docker "$@"; }
           client() { sudo ip netns exec uos-client "$@"; }
           compose() { d compose -p bridge-test -f lab.json "$@"; }
           for try in {1..45}; do
             if d info >/dev/null 2>&1; then break; fi
+            if ! sudo kill -0 "$engine" 2>/dev/null; then break; fi
             sleep 1
           done
           if ! d info >/dev/null 2>&1; then
