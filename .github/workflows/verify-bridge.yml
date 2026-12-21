@@ -81,7 +81,7 @@ jobs:
           for my $q (qw(01000000 02080000)) {
               my $s=IO::Socket::INET->new(LocalAddr=>'127.0.0.1', LocalPort=>0,
                   Proto=>'udp', Broadcast=>1) or die "loopback socket";
-              $s->send(pack("H*", $q), 0, sockaddr_in(10001, inet_aton('127.255.255.255')));
+              $s->send(pack("H*", $q), 0, scalar sockaddr_in(10001, inet_aton('127.255.255.255')));
               if (!IO::Select->new($s)->can_read(2)) { print "Loopback $q no reply\n"; next; }
               my $peer=$s->recv(my $p, 65535);
               my ($port, $addr)=sockaddr_in($peer);
