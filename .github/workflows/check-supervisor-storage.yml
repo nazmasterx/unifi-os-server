@@ -1,0 +1,482 @@
+name: Home Assistant Supervisor integration
+on:
+  push:
+    branches: [ci/test-supervisor-storage]
+    paths: [.github/workflows/check-supervisor-storage.yml]
+
+permissions: {}
+jobs:
+  supervisor:
+    name: ${{ matrix.arch }} / ${{ matrix.route }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        route: [upgrade, recovery]
+        include:
+          - {arch: amd64, runner: ubuntu-24.04, cpu: x86_64, ha_arch: amd64, machine: qemux86-64}
+          - {arch: arm64, runner: ubuntu-24.04-arm, cpu: aarch64, ha_arch: aarch64, machine: qemuarm-64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      SUP_VERSION: '2026.12.4'
+      BASE_V5: cbbd1ccf0d5715afdeee5e619f748b5c82c6a952
+      CANDIDATE: 3eb819098d086bdd93a0a74f28966a6d27f05881
+      ARCH: ${{ matrix.arch }}
+      CPU: ${{ matrix.cpu }}
+      ROUTE: ${{ matrix.route }}
+      HA_ARCH: ${{ matrix.ha_arch }}
+      MACHINE: ${{ matrix.machine }}
+    steps:
+      - name: Check runner, pin both sources and assemble local apps
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          test "$(uname -m)" = "$CPU"
+          echo "Native $ARCH ($CPU), Supervisor $SUP_VERSION, machine $MACHINE, $ROUTE"
+          docker version --format '{{.Server.Version}}'
+          df -h / | tail -1
+          fetch() {
+            git init -q "$1"
+            git -C "$1" fetch -q --depth=1 --no-tags "https://github.com/$2.git" "$3"
+            git -C "$1" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$1" rev-parse HEAD)" = "$3"
+            git -C "$1" rev-parse HEAD
+          }
+          fetch old lemker/unifi-os-server "$BASE_V5"
+          fetch fixed "$GITHUB_REPOSITORY" "$CANDIDATE"
+          check() { test "$(git hash-object "$1")" = "$2"; }
+          check old/uos-entrypoint.sh e91ac8295c5e5fa5289a6a67eb766a8b9c34d67f
+          check old/ha-app/config.yaml 5561f668944e7c95a0f9f2660c9a18755d21ceb4
+          check old/Dockerfile be3695acc275ff184a5eeed46ef4c1aa16f4fd26
+          check fixed/uos-entrypoint.sh e391d771c8d03d8a09eb8091ec917bc23245cf67
+          check fixed/ha-app/config.yaml 906e8f5b62275fd1f34056d3a784e2bcf24747b5
+          check fixed/Dockerfile 2932b9cf87c6fd47778d00fd42fdfdc3328843d1
+          check fixed/uos-discovery-forwarder.pl 5f356c0248e894fdf13b0f307ff4f537d6538920
+          check fixed/uos-patch-ui.sh f4b79fed1d412186bbcc59fc34f7bc2dbaad3a44
+          for tree in old fixed; do
+            mkdir "$tree/app"
+            cp -r "$tree/ha-app/." "$tree/app/"
+            cp "$tree/Dockerfile" "$tree/uos-entrypoint.sh" "$tree/app/"
+            # Ask Supervisor to build the exact Dockerfile instead of pulling a released app.
+            test "$(grep -c '^image:' "$tree/app/config.yaml")" = 1
+            sed -i '/^image: ghcr.io\/lemker\/unifi-os-server$/d' "$tree/app/config.yaml"
+            ! grep -q '^image:' "$tree/app/config.yaml" || exit 1
+          done
+          cp fixed/{uos-discovery-forwarder.pl,uos-patch-ui.sh} fixed/app/
+          (cd fixed && python3 test-ha-storage.py)
+          python3 -m venv "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check/bin/pip" install --disable-pip-version-check --only-binary=:all: -q pymongo==4.10.1 dnspython==2.7.0
+      - name: Start the official Supervisor image on the disposable runner
+        run: |
+          set -euo pipefail
+          # Follow the Supervisor project's run_supervisor CI recipe on a fresh hosted VM.
+          image="ghcr.io/home-assistant/$HA_ARCH-hassio-supervisor:$SUP_VERSION"
+          docker pull -q "$image"
+          test "$(docker image inspect -f '{{.Architecture}}' "$image")" = "$ARCH"
+          docker image inspect -f '{{index .RepoDigests 0}}' "$image"
+          mkdir /tmp/supervisor
+          mkdir -p /tmp/supervisor/data/apps/local
+          cp -r old/app /tmp/supervisor/data/apps/local/unifi
+          docker run -d --name hassio_supervisor --privileged \
+            --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+            -v /run/docker.sock:/run/docker.sock:rw -v /run/dbus:/run/dbus:ro \
+            -v /run/supervisor:/run/os:rw -v /tmp/supervisor/data:/data:rw,slave \
+            -v /etc/machine-id:/etc/machine-id:ro \
+            -e SUPERVISOR_SHARE=/tmp/supervisor/data -e SUPERVISOR_NAME=hassio_supervisor \
+            -e SUPERVISOR_DEV=1 -e SUPERVISOR_MACHINE="$MACHINE" "$image" >/dev/null
+      - name: Wait for Core, install the v5 app through Supervisor and check its database on two boots
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/db.py" <<'PYCODE'
+          import sys
+          from pathlib import Path
+          from pymongo import MongoClient
+          from pymongo.errors import PyMongoError
+
+          def check(phase):
+              record = {'_id': 'upgrade-probe', 'value': 'synthetic-v5-record', 'count': 42}
+              for port in (27117, 27017):
+                  try:
+                      with MongoClient('127.0.0.1', port, directConnection=True, serverSelectionTimeoutMS=1600,
+                                       connectTimeoutMS=1300, socketTimeoutMS=5000) as client:
+                          dbpath = client.admin.command('getCmdLineOpts')['parsed']['storage']['dbPath'].rstrip('/')
+                          if not dbpath.endswith('/db') or 'unifi' not in dbpath:
+                              print('Skipped unrelated DB path')
+                              continue
+                          if 'ace' not in client.list_database_names():
+                              print('Network DB not initialised yet')
+                              continue
+                          print(phase, 'Network storage', dbpath, 'MongoDB', client.server_info()['version'],
+                                'engine', client.admin.command('serverStatus')['storageEngine']['name'], flush=True)
+                          data = client.ace.get_collection('migration_ci_probe')
+                          control = client.migration_control.records
+                          if phase == 'seed':
+                              data.insert_one(record)
+                              control.insert_one(record)
+                              assert client.admin.command('fsync')['ok'] == 1
+                              print('Persisted both records with MongoDB fsync')
+                          site = client.ace.site.find_one({'name': 'default'}, {'_id': 1})
+                          key = Path(__file__).with_name('site')
+                          if phase == 'seed' and site:
+                              key.write_text(str(site['_id']))
+                          same = bool(site and key.exists() and key.read_text() == str(site['_id']))
+                          valid = data.find_one({'_id': record['_id']}) == record
+                          intact = control.find_one({'_id': record['_id']}) == record
+                          print('Network collections', len(client.ace.list_collection_names()), 'site exists', bool(site),
+                                'original site', same, 'Network marker', valid, 'control DB marker', intact, flush=True)
+                          if not valid or not intact or not same:
+                              raise SystemExit('Network record, default site or control record missing or changed')
+                          print(phase, 'Network DB on', port, 'synthetic record verified')
+                          return
+                  except PyMongoError as exc:
+                      print(port, type(exc).__name__)
+              raise SystemExit('Network database unavailable')
+
+          check(sys.argv[1])
+          PYCODE
+          cat > "$RUNNER_TEMP/test.py" <<'PYCODE'
+          """Exercise Supervisor app operations on a fresh GitHub-hosted VM."""
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess as sp
+          import sys
+          import time
+
+          slug = "local_unifi_os_server"
+          app = "app_" + slug
+          root = Path("/tmp/supervisor/data")
+          cfg = root / "app_configs" / slug
+          private = root / "apps/data" / slug
+          temp = Path(os.environ["RUNNER_TEMP"])
+          dirs = "data persistent var/log srv var/lib/unifi var/lib/mongodb etc/rabbitmq/ssl".split()
+          route = os.environ["ROUTE"]
+          v5, v6 = "1.8.0", "2.0.0"
+
+          def require(value, message):
+              if not value:
+                  raise SystemExit(message)
+
+          def run(*args, optional=False, timeout=120, binary=False):
+              result = sp.run(args, capture_output=True, timeout=timeout)
+              if result.returncode:
+                  if optional:
+                      return b"" if binary else ""
+                  # Never echo arguments, options, whole inspection records or raw service logs.
+                  raise SystemExit(f"{args[0]} exited {result.returncode} at {sys._getframe(1).f_lineno}")
+              return result.stdout if binary else result.stdout.decode(errors="replace").strip()
+
+          def wait(label, check, limit=360, interval=4):
+              print("Waiting for", label)
+              t0 = time.monotonic()
+              while time.monotonic() - t0 < limit:
+                  if check():
+                      print(label, "confirmed after", round(time.monotonic()-t0), "s")
+                      return
+                  if 90 <= time.monotonic()-t0 < 90+interval+1 or 240 <= time.monotonic()-t0 < 240+interval+1:
+                      print("Still waiting",label,run("docker","ps","--format","{{.Names}} {{.Status}}",optional=True)[:600])
+                      if not inspect("{{.State.Running}}","hassio_supervisor")=="true":
+                          raise SystemExit("Supervisor stopped")
+                  time.sleep(interval)
+              raise SystemExit("Timeout waiting for " + label)
+
+          def brief(s):
+              # Keep diagnostics to the local container and generic build or API errors.
+              s = re.sub(r"\x1b\[[0-9;]*m", "", str(s))
+              s = re.sub(r"(?i)(?:token|password|authorization|cookie|bearer|secret|key=).*", "[filtered]", s)
+              s = re.sub(r"https?://\S+|[a-zA-Z0-9._-]+@\S+|[a-zA-Z0-9_=./+-]{30,}", "[filtered]", s)
+              return s[:350].replace("\n", " ").replace("::", ":")
+
+          def ha(*args, optional=False):
+              p = sp.run(["docker","exec","hassio_cli","ha",*args,"--no-progress","--raw-json"],
+                         text=True, capture_output=True, timeout=800)
+              try:
+                  obj = json.loads(p.stdout)
+              except ValueError:
+                  obj = {}
+              if p.returncode == 0 and obj.get("result") == "ok":
+                  return obj.get("data") or {}
+              if optional:
+                  return None
+              print("Supervisor operation failed:", *args[:2])
+              print(brief(obj.get("message","") or p.stderr or p.stdout))
+              raise SystemExit(1)
+
+          def inspect(field, name=app):
+              return run("docker","inspect","--format",field,name,optional=True)
+
+          def inside(*args, **kwargs):
+              return run("docker","exec",app,*args,**kwargs)
+
+          def exists(f):
+              return sp.run(
+                  ["sudo","test","-e",str(f)]).returncode == 0
+
+          def verify_source(tree):
+              expected = Path(tree,"uos-entrypoint.sh").read_bytes()
+              require(inside("cat","/root/uos-entrypoint.sh",binary=True) == expected,
+                      "Live entrypoint differs from pinned source")
+              image = inspect("{{.Image}}")
+              require(run("docker","image","inspect","--format","{{.Architecture}}",image) == os.environ["ARCH"],
+                      "Incorrect app architecture")
+              print("Live app architecture and stock Dockerfile entrypoint bytes verified for", tree)
+
+          def check_db(phase):
+              pid = inspect("{{.State.Pid}}")
+              require(pid.isdigit() and int(pid)>1, "App is not running")
+              # Only the test probe joins the network namespace. No database port is published.
+              sp.run(["sudo","nsenter","--net","--target",pid,"--",str(temp/"check/bin/python"),
+                      "-u",str(temp/"db.py"),phase],check=True,timeout=60)
+
+          def sup_ready():
+              info = ha("supervisor","info",optional=True)
+              if not info or info.get("version") != os.environ["SUP_VERSION"]:
+                  return False
+              core = ha("core","info",optional=True) or {}
+              jobs = ha("jobs","info",optional=True)
+              if not jobs or any(j.get("name")=="home_assistant_core_install" and not j.get("done")
+                                 for j in jobs.get("jobs",[])):
+                  return False
+              ver = core.get("version")
+              if not ver or ver == "landingpage" or inspect("{{.State.Running}}","homeassistant") != "true":
+                  return False
+              code=run("curl","--noproxy","*","--max-time","5","-s","-o","/dev/null","-w","%{http_code}",
+                       "http://127.0.0.1:8123/api/",optional=True)
+              if code not in {"200","401"}:
+                  return False
+              print("Supervisor",info["version"],"Home Assistant Core",ver,"Core API",code)
+              return True
+
+          def app_info():
+              return ha("apps","info",slug,optional=True) or {}
+
+          def version(info, field="version"):
+              return str(info.get(field,"")).lstrip("v")
+
+          def running():
+              return inspect("{{.State.Running}}") == "true"
+
+          def mounted():
+              m = json.loads(inspect("{{json .Mounts}}"))
+              for dest,path in (("/data",private),("/config",cfg)):
+                  require(any(x["Destination"]==dest and x["Type"]=="bind" and x["RW"]
+                              and os.path.realpath(x["Source"])==str(path) for x in m),
+                          "Expected Supervisor bind missing at "+dest)
+              require(not any(x["Destination"].endswith("docker.sock") for x in m),
+                      "App was given Docker access")
+              inside("bash","-ec", """
+                mountpoint -q /config
+                test ! -f /data/options.json
+                for d in "$@"; do
+                  mountpoint -q "/$d"
+                  test "/config/$d" -ef "/$d"
+                done
+              ""","bash",*dirs)
+              require(exists(private/"options.json") and not exists(private/"uos_uuid")
+                      and not exists(private/"unifi/data"),"Unexpected private storage contents")
+              print("Supervisor supplied writable config and private options. All seven inner mounts are correct.")
+
+          def ready(tree, phase):
+              expected = v5 if tree=="old" else v6
+              def ok():
+                  if not running():
+                      return False
+                  if inside("bash","-ec", """
+                    for svc in unifi-core unifi nginx; do systemctl is-active --quiet "$svc"; done
+                    ss -lnt | grep -q ':8080 '
+                    ss -lnt | grep -q ':8443 '
+                    test "$(curl -s --max-time 5 -o /dev/null -w "%{http_code}" http://127.0.0.1/api/ping)" = 204
+                    echo ready
+                  """,optional=True) != "ready":
+                      return False
+                  code = run("curl","--noproxy","*","-ks","--max-time","5","-o","/dev/null",
+                             "-w","%{http_code}","https://127.0.0.1:11443/",optional=True)
+                  info=app_info()
+                  return code=="200" and version(info)==expected and info.get("state")=="started"
+              wait("Supervisor state, UniFi Core, Network, nginx, ping 204 and published HTTPS 200",ok)
+              verify_source(tree)
+              mounted()
+              key = inside("cat","/data/uos_uuid",binary=True)
+              require(key.strip(),"Empty console identity")
+              ref=temp/"identity"
+              if phase=="seed":
+                  ref.write_bytes(key)
+              require(ref.read_bytes()==key,"Console identity changed")
+              if tree=="fixed":
+                  inside("bash","-ec", """
+                    test -s /data/unifi/data/ci-retained
+                    grep -qx "legacy fixture" /data/unifi/data/ci-retained
+                    test -d /data/unifi/data/db
+                    test ! -e /var/lib/unifi/db
+                    test ! -e /data/unifi/data.migrating
+                    test -f /persistent/.migrated60
+                  """)
+              check_db(phase)
+              print(phase,"verified, console identity and site intact")
+
+          def stop():
+              ha("apps","stop",slug)
+              wait("Supervisor stopped the app",lambda: not running(),90)
+
+          def logs():
+              r=sp.run(["docker","logs",app],stdout=sp.PIPE,stderr=sp.STDOUT,timeout=20,text=True)
+              return r.stdout
+
+          def digest():
+              out=run("sudo","bash","-euc", """
+                set -o pipefail
+                cd "$1"
+                test -s data/uos_uuid
+                test -d var/lib/unifi/db
+                test -s var/lib/unifi/ci-retained
+                test ! -e data/unifi/data
+                test ! -e data/unifi/data.migrating
+                test ! -e persistent/.migrated60
+                find var/lib/unifi data/uos_uuid persistent/.config/version -type f -print0 |
+                  sort -z | xargs -0 sha256sum | sha256sum
+              ""","bash",str(cfg))
+              require(len(out)>=64,"Missing digest")
+              return out
+
+          def launch():
+              wait("Supervisor and Home Assistant Core",sup_ready,720)
+              require(ha("network","info") is not None,"Supervisor network API")
+              ha("store","reload")
+              print("Installing v5 through Supervisor's local app builder")
+              ha("apps","install",slug)
+              info = app_info()
+              require(version(info)==v5 and info["build"],"Supervisor did not install local v5")
+              ha("apps","start",slug)
+              ready("old","seed")
+              inside("bash","-ec",'echo "legacy fixture" > /var/lib/unifi/ci-retained; chown unifi:unifi /var/lib/unifi/ci-retained')
+              stop()
+              # A new factory-default Network site reinitializes on a v5-only restart.
+              # Model a configured site in this VM only, then prove the v5 control boot.
+              run("sudo","bash","-euc", """
+                test -s "$1"
+                if grep -q "^is_default=" "$1"; then
+                  sed -i 's/^is_default=.*/is_default=false/' "$1"
+                else
+                  printf "\\nis_default=false\\n" >> "$1"
+                fi
+                test "$(grep -cx is_default=false "$1")" = 1
+              ""","bash",str(cfg/"var/lib/unifi/system.properties"))
+              ha("apps","start",slug)
+              ready("old","v5-control")
+
+          def fault():
+              # Obstruct only the last of the seven mounts in this disposable app.
+              # Use the real Supervisor/Docker mount namespace and no mocked commands.
+              target=cfg/"etc/rabbitmq/ssl"
+              hold=cfg/"ci-ssl-save"
+              require(exists(target) and not exists(hold),"Missing v5 SSL folder or stale fixture")
+              before=digest()
+              run("sudo","mv","-T",str(target),str(hold))
+              try:
+                  run("sudo","touch",str(target))
+                  # Supervisor may acknowledge container creation before its entrypoint exits.
+                  ha("apps","start",slug,optional=True)
+                  wait("App exited 1 before migration",lambda:inspect("{{.State.Status}} {{.State.ExitCode}}")=="exited 1",65,1)
+                  output=logs()
+                  require("Failed to mount /config/etc/rabbitmq/ssl at /etc/rabbitmq/ssl. Stopping before migration." in output,
+                          "Missing path-specific failure")
+                  require(all(s not in output for s in ("Home Assistant setup applied!", "Moving UniFi Network data",
+                          "Setting UOS_UUID", "Setting APP_VERSION")), "Entry point continued beyond guard")
+                  require(digest()==before and not exists(private/"uos_uuid") and not exists(private/"unifi/data"),
+                          "The failed start changed storage")
+                  print("Last mount obstructed. Exit 1, path-specific error, original files unchanged and no migration marker.")
+              finally:
+                  if not running() and exists(hold):
+                      run("sudo","unlink",str(target))
+                      run("sudo","mv","-T",str(hold),str(target))
+              ha("apps","start",slug)
+
+          def upgrade():
+              require(version(app_info())==v5 and running(),"Expected running v5")
+              if route=="recovery":
+                  stop()
+              # Swap only the staged store source and ask Supervisor to do the update.
+              run("sudo","cp","-r","fixed/app/.",str(root/"apps/local/unifi"))
+              ha("store","reload")
+              wait("Store advertises the v6 update",lambda:version(app_info(),"version_latest")==v6,90)
+              require(app_info().get("update_available"),"No v6 upgrade offered")
+              ha("apps","update",slug)
+              require(version(app_info())==v6,"Installed version did not advance")
+              if route=="recovery":
+                  require(not running(),"Expected update of a stopped app")
+                  fault()
+              ready("fixed","upgrade")
+              require(logs().count("UniFi Network data moved!")==1,"Expected exactly one Network data move")
+              previous=inspect("{{.Id}}")
+              ha("apps","restart",slug)
+              ready("fixed","restart")
+              require(previous and inspect("{{.Id}}")!=previous,"App container was not recreated")
+              require("UniFi Network data moved!" not in logs(),"Migration repeated")
+              print("Supervisor recreated v6 with exactly one migration across the two boots.")
+
+          def restore():
+              stop()
+              require(exists(cfg/"data/unifi/data/db"),"No v6 DB to back up")
+              print("Creating a cold Supervisor app backup with its local image and both persistent trees")
+              backup=ha("backups","new","--app",slug,"--uncompressed")
+              require(backup.get("slug"),"Missing app backup")
+              require(slug=="local_unifi_os_server" and cfg.is_relative_to(root),"Unexpected test app")
+              ha("apps","uninstall",slug,"--remove-config")
+              require(not exists(cfg) and not exists(private),"Supervisor left app data behind")
+              print("Supervisor uninstalled the local app, removing private and config storage.")
+              ha("backups","restore",backup["slug"],"--app",slug)
+              require(exists(cfg/"data/unifi/data/db"),"App restore did not restore the Network DB")
+              if not running():
+                  ha("apps","start",slug)
+              ready("fixed","restored")
+              require("UniFi Network data moved!" not in logs(),"Restore repeated migration")
+              require(sup_ready(),"Supervisor or Home Assistant Core not ready after restore")
+              print("PASS: Supervisor install, update, restart, backup, uninstall and restore.")
+              with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as result:
+                  print(f"### {os.environ['ARCH']} / {route}",file=result)
+                  print(f"Supervisor {os.environ['SUP_VERSION']} installed v5.1.42 and updated to v6.0.24. Verified all seven binds, HTTPS, console identity, site and two persistent records after recreation and after removing and restoring the app. Tested {os.environ['CANDIDATE']}.",file=result)
+
+          def diagnostics():
+              print("Container states")
+              print(run("docker","ps","-a","--format","{{.Names}} {{.Status}}",optional=True)[:950])
+              for name in ("hassio_supervisor",app):
+                  raw=sp.run(["docker","logs","--tail","260",name],stdout=sp.PIPE,stderr=sp.STDOUT,
+                             text=True,timeout=12).stdout
+                  recent=[l for l in raw.splitlines() if re.search(
+                      r"(?i)error|fail(ed|ure)|critical|not supported|cannot|unhealthy|build for|migration|^Home Assistant|^mount:|^Setting APP_VERSION|unifi_os_server|^systemd",l)]
+                  print(name,"filtered diagnostics")
+                  for line in recent[-18:]:
+                      print(brief(line))
+              print("Supervisor/Core and app state")
+              for args in [("supervisor","info"),("core","info"),("apps","info",slug)]:
+                  info=ha(*args,optional=True) or {}
+                  print(args[0],{k:info.get(k) for k in ("state","version","version_latest","healthy","build","watchdog")})
+              if running():
+                  print(inside("systemctl","show","unifi","unifi-core","nginx","-p","ActiveState","-p","Result",optional=True))
+                  print(inside("bash","-c",'for i in /config /data /persistent /var/lib/unifi; do mountpoint "$i"; done',optional=True))
+                  print(inside("bash","-c",'for i in /config /data; do test ! -e "$i/uos_uuid" || echo "Identity present"; done',optional=True))
+
+          {"launch":launch,"upgrade":upgrade,"restore":restore,"diagnose":diagnostics}[sys.argv[1]]()
+          PYCODE
+          python3 -u "$RUNNER_TEMP/test.py" launch
+      - name: Update with Supervisor, verify the seven binds and restart the v6 app
+        run: |
+          python3 -u "$RUNNER_TEMP/test.py" upgrade
+      - name: Back up, uninstall including config, restore, then verify both database records
+        run: |
+          python3 -u "$RUNNER_TEMP/test.py" restore
+      - name: Show limited test diagnostics
+        if: failure()
+        run: |
+          if test -f "$RUNNER_TEMP/test.py"; then python3 -u "$RUNNER_TEMP/test.py" diagnose; fi
+          df -h / | tail -1
+      - name: Stop the disposable Supervisor lab without exporting data
+        if: always()
+        run: |
+          docker rm -f hassio_supervisor >/dev/null 2>&1 || true
+          for name in app_local_unifi_os_server homeassistant hassio_cli hassio_dns hassio_multicast hassio_audio hassio_observer; do
+            docker rm -f "$name" >/dev/null 2>&1 || true
+          done
+          echo "No images, logs or backups exported from the disposable VM."
