@@ -17,7 +17,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     env:
-      SOURCE: b8719b642d1a0408b98672a93cf774cbda8b3e70
+      SOURCE: f6e2bb1345c261ef7bf215921e621de86a884cb1
       ARCH: ${{ matrix.arch }}
       CPU: ${{ matrix.cpu }}
       PLATFORM: ${{ matrix.platform }}
@@ -254,6 +254,10 @@ jobs:
                 test ! -e /run/uos-lan-report/pending
                 test ! -e /run/uos-lan-report/stock
                 systemctl is-active --quiet uos-endpoint
+                adapter_pid=$(systemctl show uos-endpoint -p MainPID --value)
+                test "$adapter_pid" -gt 1
+                test "$(id -u uos-endpoint)" -ne 0
+                test "$(stat -c %u /proc/$adapter_pid)" = "$(id -u uos-endpoint)"
               fi
             ' sh "$report"
             if [ "$report" != stock ]; then

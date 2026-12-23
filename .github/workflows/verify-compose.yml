@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 22
     env:
       BASE: ab198547154ddb38377acc3c7762997b04f48db2
-      PR: b8719b642d1a0408b98672a93cf774cbda8b3e70
+      PR: f6e2bb1345c261ef7bf215921e621de86a884cb1
       ARCH: ${{ matrix.arch }}
       CPU: ${{ matrix.cpu }}
     steps:
