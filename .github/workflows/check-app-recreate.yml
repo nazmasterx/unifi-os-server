@@ -24,7 +24,7 @@ jobs:
       ENTRY: ${{ matrix.entry }}
       ARCH: ${{ matrix.arch }}
       CPU: ${{ matrix.cpu }}
-      TARGET: 11.1.61-38169-1
+      REQUESTED: 11.1.61-38169-1
       SERVER: v6-persistence-check
       NET: v6-bridge
     steps:
@@ -153,11 +153,23 @@ jobs:
           report
           step=install
           # Use the real package manager, no account, no host ports, no package fixtures.
-          if ! timeout 600 docker exec "$SERVER" uos runnable install unifi --version "$TARGET" > "$RUNNER_TEMP/install.log" 2>&1; then
-            grep -Eio 'not found|timed out|error [0-9]+|unsupported|refused|failed|unavailable|forbidden|not authorized|not permitted|could not resolve|temporary failure|certificate|no space left|bad file descriptor|[45][0-9][0-9] [a-zA-Z ]{1,28}' "$RUNNER_TEMP/install.log" | sort -u | head -20 || true
+          # Only use a newer release when the requested build is absent from the normal catalogue.
+          timeout 60 docker exec "$SERVER" uos runnable latest-versions > "$RUNNER_TEMP/versions" 2>&1 || true
+          grep -Eio 'unifi.{0,12}[0-9]+[.][0-9]+[.][0-9]+(-[0-9]+)*' "$RUNNER_TEMP/versions" | grep -Eo '[0-9]+[.][0-9]+[.][0-9]+(-[0-9]+)*' | head -10 || true
+          lookup() {
+            timeout 600 docker exec "$SERVER" uos runnable install unifi "$@" > "$RUNNER_TEMP/install.log" 2>&1
+          }
+          if lookup --version "$REQUESTED"; then
+            TARGET="$REQUESTED"
+          elif grep -qi 'not found' "$RUNNER_TEMP/install.log" && lookup; then
+            TARGET=$(package)
+            echo "Requested version unavailable via uos. Testing the default update: $TARGET"
+          else
+            grep -Eio 'not found|package was not found|api error|unable to fetch|service unavailable|failed to download|could not install|timed out|error [0-9]+|unsupported|refused|failed|unavailable|forbidden|not authorized|not permitted|could not resolve|temporary failure|certificate|no space left|bad file descriptor|[45][0-9][0-9] [a-zA-Z ]{1,28}' "$RUNNER_TEMP/install.log" | sort -u | head -20 || true
             echo 'Installation failed. No recreation conclusion is possible.'
             failed "$LINENO"
           fi
+          inside dpkg --compare-versions "$TARGET" gt "$bundled"
           ready "$TARGET"
           test "$(identity)" = "$original"
           report
@@ -191,4 +203,4 @@ jobs:
               docker volume rm "v6-check-$path" >/dev/null
             fi
           done
-          rm -f "$RUNNER_TEMP/install.log"
+          rm -f "$RUNNER_TEMP/install.log" "$RUNNER_TEMP/versions"
