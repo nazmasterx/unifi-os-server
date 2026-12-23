@@ -98,6 +98,13 @@ jobs:
                 test ! -e "$d" || echo "Present $d"
               done
               ss -lnt | grep -E ":(27017|27117|8443|8080|443) " | awk "{print \$4}" || true
+                for log in /usr/lib/unifi/logs/server.log /var/log/unifi/server.log /data/unifi/logs/server.log; do
+                  if test -r "$log"; then
+                    echo "Application startup indicators"
+                    grep -Eoi "factory reset|isDefault|not configured|db repair|drop database|dropDatabase|resetting database|db migration|database migration|initializing database|restoring backup|reset to default|migrating database|unconfigured|Invalid featureCompatibilityVersion" "$log" | sort | uniq -c || true
+                    break
+                  fi
+                done
               for u in http://127.0.0.1/api/ping https://127.0.0.1:8443/status https://127.0.0.1/; do
                 curl -ks --max-time 4 -o /dev/null -w "HTTP %{http_code} " "$u" || true
               done
@@ -143,7 +150,21 @@ jobs:
             local pid
             pid=$(docker inspect -f '{{.State.Pid}}' "$server")
             test "$pid" -gt 1
-            sudo nsenter --net --target "$pid" -- "$RUNNER_TEMP/check/bin/python" "$RUNNER_TEMP/db.py" "$1"
+            sudo nsenter --net --target "$pid" -- "$RUNNER_TEMP/check/bin/python" -u "$RUNNER_TEMP/db.py" "$1"
+          }
+          snapshot() {
+            local src=$1 phase=$2
+            docker run -d --stop-signal SIGTERM --network none --name "$server" -v "$src:/snapshot:ro" --entrypoint /bin/bash upgrade:fixed -ec '
+              mkdir -p /tmp/unifi/db
+              cp -a "/snapshot/$1/." /tmp/unifi/db/
+              exec /usr/bin/mongod --dbpath /tmp/unifi/db --bind_ip 127.0.0.1 --port 27117
+            ' bash "$3" >/dev/null
+            for n in {1..30}; do
+              if inside bash -c 'ss -lnt | grep -q ":27117 "' 2>/dev/null; then break; fi
+              sleep 1
+            done
+            db "$phase"
+            stop
           }
           identity() { inside sha256sum /data/uos_uuid; }
           fingerprint() {
@@ -152,6 +173,7 @@ jobs:
           CONTENT
           cat > "$RUNNER_TEMP/db.py" <<'CONTENT'
           import sys
+          from pathlib import Path
           from pymongo import MongoClient
           from pymongo.errors import PyMongoError
 
@@ -168,11 +190,25 @@ jobs:
                           if 'ace' not in client.list_database_names():
                               print('Network DB not initialised yet')
                               continue
-                          print('Network storage', dbpath, 'MongoDB', client.server_info()['version'])
+                          print(phase, 'Network storage', dbpath, 'MongoDB', client.server_info()['version'],
+                                'engine', client.admin.command('serverStatus')['storageEngine']['name'], flush=True)
                           data = client.ace.get_collection('migration_ci_probe')
+                          control = client.migration_control.records
                           if phase == 'seed':
                               data.insert_one(record)
-                          if data.find_one({'_id': record['_id']}) != record:
+                              control.insert_one(record)
+                              assert client.admin.command('fsync')['ok'] == 1
+                              print('Persisted both records with MongoDB fsync')
+                          site = client.ace.site.find_one({'name': 'default'}, {'_id': 1})
+                          key = Path(__file__).with_name('site')
+                          if phase == 'seed' and site:
+                              key.write_text(str(site['_id']))
+                          same = bool(site and key.exists() and key.read_text() == str(site['_id']))
+                          valid = data.find_one({'_id': record['_id']}) == record
+                          intact = control.find_one({'_id': record['_id']}) == record
+                          print('Network collections', len(client.ace.list_collection_names()), 'site exists', bool(site),
+                                'original site', same, 'Network marker', valid, 'control DB marker', intact, flush=True)
+                          if not valid or not intact:
                               raise SystemExit('Migration record missing or changed')
                           print(phase, 'Network DB on', port, 'synthetic record verified')
                           return
@@ -185,6 +221,7 @@ jobs:
           source "$RUNNER_TEMP/lib.sh"
           docker network create --internal --subnet 192.0.2.0/24 --gateway 192.0.2.1 migration-test >/dev/null
           up old
+          inside bash -ec 'readlink -f /usr/lib/unifi/data/db; test /usr/lib/unifi/data/db -ef /var/lib/unifi/db'
           inside test -d /var/lib/unifi/db
           inside test ! -e /data/unifi/data
           inside test ! -e /persistent/.migrated60
@@ -193,6 +230,15 @@ jobs:
           identity > "$RUNNER_TEMP/uuid"
           inside bash -ec 'printf "legacy fixture\n" > /var/lib/unifi/ci-retained; chown unifi:unifi /var/lib/unifi/ci-retained'
           stop
+          snapshot upgrade-var-lib-unifi offline-v5 db
+          if [[ "$SCENARIO" = retry ]]; then
+            echo 'Recreate v5 as a control before injecting failures'
+            up old
+            db control-v5
+            test "$(identity)" = "$(cat "$RUNNER_TEMP/uuid")"
+            stop
+            snapshot upgrade-var-lib-unifi offline-control db
+          fi
           offline 'test -s /persistent/.config/version; grep -Eq "^[^.]+\\.[^.]+\\.v?5\\." /persistent/.config/version; test -n "$(find /var/lib/unifi/db -type f -size +0c -print -quit)"'
           fingerprint > "$RUNNER_TEMP/original"
           echo 'Stopped v5 cleanly and confirmed a persisted v5 installation with a real database.'
@@ -245,6 +291,7 @@ jobs:
             if [[ "$phase" = upgrade ]]; then test "$moves" = 1; else test "$moves" = 0; fi
             echo "$phase passed. Identity, database record, moved file, inform address and migration marker verified."
             stop
+            snapshot upgrade-data "offline-$phase" unifi/data/db
           done
           printf '### %s (%s) / %s\n\n' "$ARCH" "$CPU" "$SCENARIO" >> "$GITHUB_STEP_SUMMARY"
           printf 'v5.1.42 → v6.0.24 → v6 recreation passed on %s. Verified the Network database record and console identity at each boot. Candidate %s.\n' "$ARCH" "$CANDIDATE" >> "$GITHUB_STEP_SUMMARY"
