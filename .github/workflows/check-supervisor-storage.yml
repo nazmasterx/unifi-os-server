@@ -70,7 +70,7 @@ jobs:
       - name: Start the official Supervisor image on the disposable runner
         run: |
           set -euo pipefail
-          # Follow the Supervisor project's run_supervisor CI recipe on a fresh hosted VM.
+          # Use Supervisor CI mounts on a new VM, with the stable channel and no dev flag.
           image="ghcr.io/home-assistant/$HA_ARCH-hassio-supervisor:$SUP_VERSION"
           docker pull -q "$image"
           test "$(docker image inspect -f '{{.Architecture}}' "$image")" = "$ARCH"
@@ -84,7 +84,7 @@ jobs:
             -v /run/supervisor:/run/os:rw -v /tmp/supervisor/data:/data:rw,slave \
             -v /etc/machine-id:/etc/machine-id:ro \
             -e SUPERVISOR_SHARE=/tmp/supervisor/data -e SUPERVISOR_NAME=hassio_supervisor \
-            -e SUPERVISOR_DEV=1 -e SUPERVISOR_MACHINE="$MACHINE" "$image" >/dev/null
+            -e SUPERVISOR_MACHINE="$MACHINE" "$image" >/dev/null
       - name: Wait for Core, install the v5 app through Supervisor and check its database on two boots
         run: |
           set -euo pipefail
@@ -134,6 +134,72 @@ jobs:
               raise SystemExit('Network database unavailable')
 
           check(sys.argv[1])
+          PYCODE
+          cat > "$RUNNER_TEMP/metadata.py" <<'PYCODE'
+          """Disposable lab only. Compare the app config before/after Supervisor restore."""
+          import collections
+          import json
+          import os
+          import stat
+          import sys
+          from pathlib import Path
+
+          action = sys.argv[1]
+          state = Path("/tmp/supervisor/unifi-owners.json")
+          cfg = Path("/tmp/supervisor/data/app_configs/local_unifi_os_server")
+          if cfg.resolve() != cfg or not cfg.is_dir() or os.getuid() != 0:
+              raise SystemExit("Missing isolated app config")
+          selected = ("data/unifi", "data/unifi-core", "data/postgresql", "var/lib/unifi", "var/log/unifi",
+                      "var/log/rabbitmq", "var/log/postgresql", "var/log/nginx", "etc/rabbitmq/ssl",
+                      "persistent", "srv")
+          if action == "save":
+              baseline = {}
+          else:
+              with state.open() as handle:
+                  baseline = json.load(handle)
+          counts = collections.Counter()
+          changes = collections.Counter()
+          corrected = collections.Counter()
+          for root, dirs, files, fd in os.fwalk(cfg, follow_symlinks=False):
+              for name in dirs + files:
+                  item = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                  kind = stat.S_IFMT(item.st_mode)
+                  if kind not in (stat.S_IFREG, stat.S_IFDIR):
+                      continue
+                  path = str((Path(root) / name).relative_to(cfg))
+                  section = next((s for s in selected if path == s or path.startswith(s+"/")), "other")
+                  recorder = [kind, item.st_uid, item.st_gid]
+                  if action == "save":
+                      baseline[path] = recorder
+                      continue
+                  old = baseline.get(path)
+                  if not old or old[0] != kind:
+                      continue
+                  counts[section] += 1
+                  if old == recorder:
+                      continue
+                  changes[section] += 1
+                  # Diagnostic only, on stopped disposable app. Restore exactly its earlier owners
+                  # for regular files/directories with the same path and type. Never follow links.
+                  if action == "compare" or item.st_uid != 0 or item.st_gid != 0 or item.st_nlink > 1 and kind == stat.S_IFREG:
+                      continue
+                  if action not in ("all", "network", "messaging"):
+                      raise SystemExit("Invalid test group")
+                  if action == "network" and section not in ("data/unifi","var/lib/unifi","var/log/unifi"):
+                      continue
+                  if action == "messaging" and section not in ("var/log/rabbitmq","etc/rabbitmq/ssl"):
+                      continue
+                  os.chown(name,old[1],old[2],dir_fd=fd,follow_symlinks=False)
+                  corrected[section]+=1
+          if action=="save":
+              os.umask(0o077)
+              with state.open("x") as handle:
+                  json.dump(baseline,handle)
+              print("Recorded app owner and group on",len(baseline),"entries in the stopped synthetic fixture")
+          else:
+              print("Owner comparison",action,"matched",sum(counts.values()),"different",dict(changes))
+              if action!="compare":
+                  print("Diagnostic only. Original owners reinstated:",dict(corrected))
           PYCODE
           cat > "$RUNNER_TEMP/test.py" <<'PYCODE'
           """Exercise Supervisor app operations on a fresh GitHub-hosted VM."""
@@ -274,6 +340,7 @@ jobs:
               if not up or not ver or ver=="landingpage" or busy or not live or not control:
                   return False
               require(str(control).lstrip("v")==os.environ["SUP_VERSION"],"Unexpected Supervisor release")
+              print("Supervisor channel",info.get("channel"),"healthy",info.get("healthy"))
               print("Supervisor",control,"Home Assistant Core",ver,"Core API",code,"port",port)
               return True
 
@@ -306,7 +373,7 @@ jobs:
                       and not exists(private/"unifi/data"),"Unexpected private storage contents")
               print("Supervisor supplied writable config and private options. All seven inner mounts are correct.")
 
-          def ready(tree, phase):
+          def ready(tree, phase, limit=360):
               expected = v5 if tree=="old" else v6
               def ok():
                   if not running():
@@ -323,7 +390,7 @@ jobs:
                              "-w","%{http_code}","https://127.0.0.1:11443/",optional=True)
                   info=app_info()
                   return code=="200" and version(info)==expected and info.get("state")=="started"
-              wait("Supervisor state, UniFi Core, Network, nginx, ping 204 and published HTTPS 200",ok)
+              wait("Supervisor state, UniFi Core, Network, nginx, ping 204 and published HTTPS 200",ok,limit)
               verify_source(tree)
               mounted()
               key = inside("cat","/data/uos_uuid",binary=True)
@@ -447,9 +514,83 @@ jobs:
               require("UniFi Network data moved!" not in logs(),"Migration repeated")
               print("Supervisor recreated v6 with exactly one migration across the two boots.")
 
+          def metadata(action):
+              require(not running() and exists(cfg/"data/unifi/data/db"),"Stopped lab app required")
+              sp.run(["sudo","python3","-I",str(temp/"metadata.py"),action],check=True,timeout=60)
+
+          def service_detail():
+              if not running():
+                  print("No running app")
+                  return
+              print("App state",app_info().get("state"),"published HTTPS status",
+                    run("curl","--noproxy","*","-ks","--max-time","5","-o","/dev/null",
+                        "-w","%{http_code}","https://127.0.0.1:11443/",optional=True))
+              print(inside("bash","-c", """
+                for unit in unifi unifi-core nginx rabbitmq-server postgresql@14-main ulp-go uos-agent; do
+                  printf '%s ' "$unit"
+                  systemctl show -p ActiveState -p SubState -p Result --value "$unit" | paste -sd, -
+                  printf '  permission errors in journal: '
+                  journalctl -u "$unit" -b -n 160 --no-pager 2>/dev/null | grep -Eic 'permission denied|AccessDenied|EACCES|not writable|Operation not permitted'
+                done
+                for unit in rabbitmq-server unifi-core unifi; do
+                  printf '%s known error categories: ' "$unit"
+                  journalctl -u "$unit" -b -n 300 --no-pager 2>/dev/null | grep -Eio 'eacces|permission denied|AccessDenied|read.only file system|file not found|failed to open log|not writable|no such file or directory|invalid permissions|could not start|boot failed|not permitted|bad owner|timed out|connection refused|ECONNREFUSED' | sort | uniq -c | paste -sd, -
+                done
+                for target in unifi:/data/unifi/data unifi:/data/unifi/data/db unifi:/var/lib/unifi unifi:/var/log/unifi rabbitmq:/var/log/rabbitmq postgres:/data/postgresql/14/main/data postgres:/var/log/postgresql; do
+                  owner=${target%%:*}
+                  path=${target#*:}
+                  test -d "$path" || continue
+                  printf '%s ' "$path"
+                  stat -c "%u:%g %a" "$path"
+                  if runuser -u "$owner" -- test -w "$path"; then echo "  writable by $owner"; else echo "  NOT writable by $owner"; fi
+                done
+                printf 'UniFi ports 8080 / 8443 listening: '
+                ss -lnt | grep -Ec ':(8080|8443) '
+                printf 'Local ping: '
+                curl -s --max-time 5 -o /dev/null -w "%{http_code}" http://127.0.0.1/api/ping
+                echo
+              """,optional=True))
+
+
+          def followup():
+              # Never turn a failed restore green. Compare app restarts in a separate step.
+              require((temp/"restore-was-started").exists() and running(),"No live restored app to compare")
+              print("Diagnostic only. The result of unassisted restore is final.")
+              service_detail()
+              def check(label):
+                  try:
+                      ready("fixed",label,limit=125)
+                  except SystemExit as error:
+                      print("Control did not recover",label,str(error))
+                      service_detail()
+                      return False
+                  require("UniFi Network data moved!" not in logs(),"Control repeated migration")
+                  require(sup_ready(),"Home Assistant not ready")
+                  with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as result:
+                      print(f"### {os.environ['ARCH']} / {route}",file=result)
+                      print(f"Upgrade and restart passed. Unassisted restore failed. The diagnostic control passed at {label} with both records and the original UUID and site.",file=result)
+                  print("CONTROL PASSED", label, "including both MongoDB records, console and site")
+                  return True
+              if route=="recovery":
+                  print("Control: retry on unmodified storage")
+                  ha("apps","restart",slug)
+                  if check("unchanged-retry"):
+                      return
+              # Different first intervention on each route, same comparison on each CPU.
+              groups = ["network","messaging"] if route=="upgrade" else ["messaging","network"]
+              for index,group in enumerate(groups+["all"]):
+                  print("Diagnostic only. Reapply original ownership for",group)
+                  stop()
+                  metadata(group)
+                  ha("apps","start",slug)
+                  if check("owners-"+"-".join(groups[:index+1]) if index<2 else "all-owners"):
+                      return
+              raise SystemExit("Ownership alone did not recover this app")
+
           def restore():
               stop()
               require(exists(cfg/"data/unifi/data/db"),"No v6 DB to back up")
+              metadata("save")
               print("Creating a cold Supervisor app backup with its local image and both persistent trees")
               backup=ha("backups","new","--app",slug,"--uncompressed")
               require(backup.get("slug"),"Missing app backup")
@@ -459,9 +600,10 @@ jobs:
               print("Supervisor uninstalled the local app, removing private and config storage.")
               ha("backups","restore",backup["slug"],"--app",slug)
               require(exists(cfg/"data/unifi/data/db"),"App restore did not restore the Network DB")
-              if not running():
-                  ha("apps","start",slug)
-              ready("fixed","restored")
+              metadata("compare")
+              ha("apps","start",slug)
+              (temp/"restore-was-started").touch()
+              ready("fixed","restored",limit=360)
               require("UniFi Network data moved!" not in logs(),"Restore repeated migration")
               require(sup_ready(),"Supervisor or Home Assistant Core not ready after restore")
               print("PASS: Supervisor install, update, restart, backup, uninstall and restore.")
@@ -489,19 +631,25 @@ jobs:
                   info=ha(*args,optional=True) or {}
                   print(args[0],{k:info.get(k) for k in ("state","version","version_latest","healthy","build","watchdog")})
               if running():
+                  service_detail()
                   print(inside("systemctl","show","unifi","unifi-core","nginx","-p","ActiveState","-p","Result",optional=True))
                   print(inside("bash","-c",'for i in /config /data /persistent /var/lib/unifi; do mountpoint "$i"; done',optional=True))
                   print(inside("bash","-c",'for i in /config /data; do test ! -e "$i/uos_uuid" || echo "Identity present"; done',optional=True))
 
-          {"launch":launch,"upgrade":upgrade,"restore":restore,"diagnose":diagnostics}[sys.argv[1]]()
+          {"followup":followup,"launch":launch,"upgrade":upgrade,"restore":restore,"diagnose":diagnostics}[sys.argv[1]]()
           PYCODE
           python3 -u "$RUNNER_TEMP/test.py" launch
       - name: Update with Supervisor, verify the seven binds and restart the v6 app
         run: |
           python3 -u "$RUNNER_TEMP/test.py" upgrade
       - name: Back up, uninstall including config, restore, then verify both database records
+        id: restore
         run: |
           python3 -u "$RUNNER_TEMP/test.py" restore
+      - name: Diagnostic only after a failed restore - compare file ownership
+        if: failure() && steps.restore.outcome == 'failure'
+        run: |
+          python3 -u "$RUNNER_TEMP/test.py" followup
       - name: Show limited test diagnostics
         if: failure()
         run: |
