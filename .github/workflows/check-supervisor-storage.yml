@@ -241,23 +241,40 @@ jobs:
                                           for j in jobs.get("jobs",[]))
               up = inspect("{{.State.Running}}","homeassistant") == "true"
               # A new instance has no account. Check a JSON API designed for this state.
-              raw = run("curl","--noproxy","*","--max-time","5","-s","-w","\\n%{http_code}",
-                        "http://127.0.0.1:8123/api/onboarding",optional=True)
-              body,_,code = raw.rpartition("\n")
+              # Supervisor reports the active port. New installs can temporarily redirect
+              # the old 8123 to that port. Never follow a redirect outside VM loopback.
+              def probe(port):
+                  raw = run("curl","--noproxy","*","--max-time","5","-s","-w","\\n%{http_code}\\n%{redirect_url}",
+                            f"http://127.0.0.1:{port}/api/onboarding",optional=True)
+                  fields = raw.splitlines()
+                  if not fields:
+                      return "", "-", ""
+                  if fields[-1].isdigit():
+                      return "\n".join(fields[:-1]), fields[-1], ""
+                  if len(fields)>1 and fields[-2].isdigit():
+                      return "\n".join(fields[:-2]),fields[-2],fields[-1]
+                  return "","-",""
+              port = core.get("port") or 8123
+              require(isinstance(port,int) and 1 <= port <= 65535,"Invalid Core HTTP port")
+              body,code,redirect = probe(port)
+              if code=="307" and (m:=re.fullmatch(r"http://127\.0\.0\.1(?::([0-9]{1,5}))?/api/onboarding",redirect)):
+                  port=int(m.group(1) or 80)
+                  require(1<=port<=65535,"Invalid redirected port")
+                  body,code,_ = probe(port)
               try:
                   status = json.loads(body)
               except ValueError:
                   status = None
               live = code=="200" and isinstance(status,list) and any(
                   isinstance(row,dict) and "step" in row and "done" in row for row in status)
-              state = (control,ver,up,busy,code if code.isdigit() else "-",live)
+              state = (control,ver,up,busy,port,code if code.isdigit() else "-",live)
               if state != getattr(sup_ready,"state",None):
-                  print("Supervisor / Core / running / install pending / onboarding HTTP / valid JSON:", *state)
+                  print("Supervisor / Core / running / install pending / port / onboarding HTTP / valid JSON:", *state)
                   sup_ready.state = state
               if not up or not ver or ver=="landingpage" or busy or not live or not control:
                   return False
               require(str(control).lstrip("v")==os.environ["SUP_VERSION"],"Unexpected Supervisor release")
-              print("Supervisor",control,"Home Assistant Core",ver,"Core API",code)
+              print("Supervisor",control,"Home Assistant Core",ver,"Core API",code,"port",port)
               return True
 
           def app_info():
