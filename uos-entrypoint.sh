@@ -138,23 +138,54 @@ if [ ! -f /persistent/.migrated60 ]; then
 
         # Save apps that are missing or outdated in the image, reinstalled after boot
         if [ -d /persistent/dpkg/bullseye/actions ]; then
-            rm -f /persistent/.migrated60-apps
-            for action in /persistent/dpkg/bullseye/actions/*; do
-                app=$(basename "$action")
-                [ "$(cat "$action" 2>/dev/null)" == "unpack" ] || continue
-                if [ "$(dpkg-query -W -f '${Status}' "$app" 2>/dev/null)" != "install ok installed" ]; then
-                    echo "$app" >> /persistent/.migrated60-apps
-                    continue
-                fi
-                shipped=$(dpkg-query -W -f '${Version}' "$app")
-                for deb in /persistent/dpkg/bullseye/packages/"$app"_*.deb; do
-                    cached=$(dpkg-deb -f "$deb" Version 2>/dev/null) || continue
-                    if dpkg --compare-versions "$cached" gt "$shipped"; then
-                        echo "$app" >> /persistent/.migrated60-apps
-                        break
+            # Keep the previous list and package cache until the new list is ready.
+            (
+                shopt -s nullglob
+                queue=/persistent/.migrated60-apps
+                pending=$(mktemp "$queue.XXXXXX") || exit 1
+                trap 'rm -f "$pending"' EXIT
+                for action in /persistent/dpkg/bullseye/actions/*; do
+                    app=${action##*/}
+                    operation=$(cat "$action") || exit 1
+                    [ "$operation" == "unpack" ] || continue
+                    # dpkg-query returns 1 for a missing package, 2 for fatal errors.
+                    status=$(dpkg-query -W -f '${Status}' -- "$app" 2>/dev/null) || [ "$?" -eq 1 ] || exit 1
+                    if [ "$status" != "install ok installed" ]; then
+                        echo "$app" >> "$pending" || exit 1
+                        continue
+                    fi
+
+                    debs=(/persistent/dpkg/bullseye/packages/"$app"_*.deb)
+                    (( ${#debs[@]} )) || continue
+                    shipped=$(dpkg-query -W -f '${Version}' -- "$app") || exit 1
+                    dpkg --validate-version "$shipped" || exit 1
+
+                    # One newer build is conclusive. Otherwise every comparison must succeed.
+                    unreadable=
+                    for deb in "${debs[@]}"; do
+                        if ! cached=$(dpkg-deb -f "$deb" Version) || ! dpkg --validate-version "$cached"; then
+                            unreadable=$deb
+                        elif dpkg --compare-versions "$cached" gt "$shipped"; then
+                            echo "$app" >> "$pending" || exit 1
+                            continue 2
+                        elif [ "$?" -ne 1 ]; then
+                            exit 1
+                        fi
+                    done
+                    if [ -n "$unreadable" ]; then
+                        echo "Cannot determine the version in $unreadable. Repair the package before retrying." >&2
+                        exit 1
                     fi
                 done
-            done
+                if [ -s "$pending" ]; then
+                    sync "$pending" && mv -fT "$pending" "$queue"
+                else
+                    rm -f "$queue"
+                fi
+            ) || {
+                echo "Failed to save the app reinstall list. Keeping the Debian 11 cache for retry." >&2
+                exit 1
+            }
         fi
 
         # Remove Debian 11 package cache
@@ -194,7 +225,17 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 TimeoutStartSec=30min
-ExecStart=/bin/bash -c 'rm -f /persistent/.migrated60-apps.failed; while read -r app; do uos runnable install "$$app" || echo "$$app" >> /persistent/.migrated60-apps.failed; done < /persistent/.migrated60-apps; if [ -f /persistent/.migrated60-apps.failed ]; then mv -f /persistent/.migrated60-apps.failed /persistent/.migrated60-apps; exit 1; fi; rm -f /persistent/.migrated60-apps'
+ExecStart=/bin/bash -ec 'queue=/persistent/.migrated60-apps; \
+    rm -f "$$queue.failed"; \
+    while read -r app; do \
+        uos runnable install "$$app" </dev/null || echo "$$app" >> "$$queue.failed"; \
+    done < "$$queue"; \
+    if [ -f "$$queue.failed" ]; then \
+        sync "$$queue.failed"; \
+        mv -fT "$$queue.failed" "$$queue"; \
+        exit 1; \
+    fi; \
+    rm -f "$$queue"'
 
 [Install]
 WantedBy=multi-user.target
