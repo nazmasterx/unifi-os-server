@@ -1,0 +1,414 @@
+name: Trace Docker 29 UDP replies
+on:
+  push:
+    branches: [ci/verify-bridge-248]
+    paths: [.github/workflows/trace-udp29.yml]
+
+# Public source and synthetic packets only. No publishing or repository access.
+permissions: {}
+jobs:
+  evidence:
+    name: UDP syscall proof on native ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04, cpu: x86_64 }
+          - { arch: arm64, runner: ubuntu-24.04-arm, cpu: aarch64 }
+    env:
+      CPU: ${{ matrix.cpu }}
+      MOBY: d47b4722349508a1cdad9fe684a649feedec33de
+    steps:
+      - name: Prepare disposable lab and four-byte echo
+        run: |
+          set -euo pipefail
+          cat > echo.go <<'END_FILE'
+          // Four-byte echo only, no application code, privileges or mounted data.
+          package main
+
+          import (
+              "fmt"
+              "net"
+          )
+
+          func main() {
+              conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 10002})
+              if err != nil { panic(err) }
+              defer conn.Close()
+              buf := make([]byte, 64)
+              fmt.Println("ready")
+              for {
+                  n, peer, err := conn.ReadFromUDP(buf)
+                  if err != nil { panic(err) }
+                  if n != 4 { continue }
+                  q := string(buf[:n])
+                  if q != "\x01\x00\x00\x00" && q != "\x02\x08\x00\x00" { continue }
+                  if _, err := conn.WriteToUDP(buf[:n],peer); err != nil { panic(err) }
+                  fmt.Printf("echo %s %x\n",peer,buf[:n])
+              }
+          }
+          END_FILE
+          cat > alter.py <<'END_FILE'
+          """Generate diagnostic builds from exactly the same v29.10.2 source tree."""
+          from pathlib import Path
+          import sys
+
+          path=Path('cmd/docker-proxy/udp_proxy_linux.go')
+          src=path.read_text()
+          mode=sys.argv[1]
+          assert mode in ('route','preferred','separate')
+          needle='\t\treturn cm.Dst, nil\n'
+          assert src.count(needle)==1
+          # IPv4 limited broadcast only. Keep the normal multi-homed unicast behaviour.
+          branch="""        if cm.Dst.Equal(net.IPv4bcast) {
+                      return nil, nil
+                  }
+          """
+          if mode!='route':
+              branch="""        if cm.Dst.Equal(net.IPv4bcast) {
+                      messages, err := syscall.ParseSocketControlMessage(oob)
+                      if err != nil { return nil, err }
+                      for _, m := range messages {
+                          if m.Header.Level == syscall.IPPROTO_IP && m.Header.Type == syscall.IP_PKTINFO && len(m.Data) >= 12 {
+                              // Linux in_pktinfo: ifindex [0:4], spec_dst [4:8], addr [8:12].
+                              // Copy the local address before the next ReadMsgUDP reuses oob.
+                              return append(net.IP(nil), m.Data[4:8]...), nil
+                          }
+                      }
+                      return nil, errors.New("missing IPv4 packet info")
+                  }
+          """
+          src=src.replace(needle,branch+needle)
+          if mode=='separate':
+              # A second experiment only. Separate reply sockets for different local
+              # addresses even if the same client reuses its source IP and port.
+              start=src.index('\t\t\tdaddr, err := readDestFromCmsg(')
+              end=src.index('\t\t\tgo proxy.replyLoop(',start)
+              src=src[:start]+src[end:]
+              src=src.replace('type connTrackKey struct {','type connTrackKey struct {\n\treplyIP string',1)
+              key='fromKey := newConnTrackKey(from)'
+              assert src.count(key)==1
+              src=src.replace(key,"""daddr, err := readDestFromCmsg(oob, proxy.ipVer)
+                  if err != nil { continue }
+                  fromKey := newConnTrackKey(from)
+                  if proxy.ipVer == ip4 { fromKey.replyIP = daddr.String() }""")
+          path.write_text(src)
+          END_FILE
+          cat > lab.sh <<'END_FILE'
+          set -euo pipefail
+          variant="$1"
+          root="$2"
+          export PATH="$root/docker:$PATH"
+          out="$root/$variant"
+          mkdir -p "$out"
+          proxy="$out/docker-proxy"
+          if [[ "$variant" == installed ]]; then proxy=$(cat "$root/installed.path"); fi
+          test -x "$proxy"
+          ns="udp29-$variant"
+          sock="unix://$out/d.sock"
+          server() { exec nsenter --net="/run/netns/$ns" -- "$@"; }
+          d() { docker --host "$sock" "$@"; }
+          cleanup() {
+            set +e
+            if [[ -n "${manual:-}" ]]; then kill -TERM "$manual" 2>/dev/null; wait "$manual"; fi
+            if [[ -S "$out/d.sock" ]]; then d rm -f echo >/dev/null 2>&1; fi
+            if [[ -n "${tracer:-}" ]]; then kill -INT "$tracer" 2>/dev/null; wait "$tracer"; fi
+            if [[ -n "${daemon:-}" ]]; then kill -TERM "$daemon" 2>/dev/null; wait "$daemon"; fi
+            for n in "$ns-AB" "$ns-C" "$ns"; do ip netns del "$n" 2>/dev/null || true; done
+          }
+          trap cleanup EXIT
+          trap 'echo "Lab $variant failed at line $LINENO"; tail -n 8 "$out/daemon.log" 2>/dev/null || true' ERR
+          for n in "$ns" "$ns-AB" "$ns-C"; do
+            ip netns add "$n"
+            ip -n "$n" link set lo up
+          done
+          # Two independent links, each with a second server address. No physical
+          # interface or default route in the test daemon or either client namespace.
+          for group in AB C; do
+            if [[ "$group" == AB ]]; then prefix=192.0.2; else prefix=198.51.100; fi
+            ip link add "lan$group" netns "$ns" type veth peer name client netns "$ns-$group"
+            ip -n "$ns" addr add "$prefix.1/24" dev "lan$group"
+            ip -n "$ns" addr add "$prefix.9/24" dev "lan$group"
+            ip -n "$ns-$group" addr add "$prefix.2/24" dev client
+            if [[ "$group" == AB ]]; then ip -n "$ns-AB" addr add 192.0.2.3/24 dev client; fi
+            ip -n "$ns" link set "lan$group" up
+            ip -n "$ns-$group" link set client up
+            test -z "$(ip -n "$ns-$group" route show default)"
+          done
+          test -z "$(ip -n "$ns" route show default)"
+          echo '{}' > "$out/daemon.json"
+          server dockerd --config-file "$out/daemon.json" --host "$sock" --exec-root "/run/$ns" \
+              --pidfile "$out/d.pid" --data-root "$out/data" --log-level warn \
+              --userland-proxy=true --userland-proxy-path="$proxy" >"$out/daemon.log" 2>&1 &
+          daemon=$!
+          for try in {1..45}; do
+            if d info >/dev/null 2>&1; then break; fi
+            kill -0 "$daemon"
+            sleep 1
+          done
+          test "$(d info --format '{{.DockerRootDir}}')" = "$out/data"
+          d version --format 'Engine {{.Server.Version}} {{.Server.GitCommit}} {{.Server.Arch}}'
+          test "$(d version --format '{{.Server.Version}}')" = 29.10.2
+          d info --format 'OS {{.OperatingSystem}} kernel {{.KernelVersion}} driver {{.Driver}} arch {{.Architecture}}'
+          d image import - lab/echo:local < "$root/echo.tar"
+          d run -d --pull never --name echo --cap-drop ALL --read-only --user 65534:65534 \
+              --security-opt=no-new-privileges --publish 0.0.0.0:10001:10002/udp lab/echo:local /echo >/dev/null
+          for try in {1..40}; do
+            if d logs echo | grep -qx ready; then break; fi
+            sleep 0.1
+          done
+          d logs echo | grep -qx ready
+          backend=$(d inspect -f '{{.NetworkSettings.Networks.bridge.IPAddress}}' echo)
+          gateway=$(d inspect -f '{{.NetworkSettings.Networks.bridge.Gateway}}' echo)
+          test -n "$backend" && test -n "$gateway"
+          echo "Lab $variant, backend $backend, gateway $gateway"
+          test -z "$(ip -n "$ns" route show default)"
+          # Attach only to the IPv4 UDP proxy spawned by our isolated daemon.
+          pid=
+          for id in $(ip netns pids "$ns"); do
+            if [[ "$(readlink -f "/proc/$id/exe" || true)" != "$(readlink -f "$proxy")" ]]; then continue; fi
+            args=$(tr '\0' ' ' < "/proc/$id/cmdline")
+            if [[ "$args" == *"-proto udp"* && "$args" == *"-host-ip 0.0.0.0"* && "$args" == *"-host-port 10001"* && "$args" == *"-container-ip $backend"* && "$args" == *"-container-port 10002"* ]]; then
+              test -z "$pid"
+              pid="$id"
+              echo "Engine launched $args"
+            fi
+          done
+          test -n "$pid"
+          test "$(awk '/^PPid:/ {print $2}' "/proc/$pid/status")" = "$(cat "$out/d.pid")"
+          cmp "$proxy" "/proc/$pid/exe"
+          sha256sum "/proc/$pid/exe"
+          strace -ff -qq -s 80 -v -e trace=recvmsg,sendmsg -o "$out/udp.trace" -p "$pid" &
+          tracer=$!
+          for try in {1..60}; do
+            if [[ "$(awk '/^TracerPid:/ {print $2}' "/proc/$pid/status")" != 0 ]]; then break; fi
+            sleep 0.1
+          done
+          test "$(awk '/^TracerPid:/ {print $2}' "/proc/$pid/status")" != 0
+          probe() {
+            for group in AB C; do
+              nsenter --net="/run/netns/$ns-$group" -- python3 probes.py "$group" "$1" > "$out/$1-$group.json"
+            done
+          }
+          probe published
+          d logs echo > "$out/peers"
+          kill -INT "$tracer"
+          wait "$tracer" || true
+          tracer=
+          # Explicitly route regular unicast through the proxy as well. The published
+          # unicast above may go through kernel DNAT and bypass it entirely.
+          server "$proxy" -proto udp -host-ip 0.0.0.0 -host-port 10011 \
+            -container-ip "$backend" -container-port 10002 3>"$out/status" &
+          manual=$!
+          for try in {1..40}; do
+            if grep -qx 0 "$out/status" 2>/dev/null; then break; fi
+            sleep 0.1
+          done
+          grep -qx 0 "$out/status"
+          probe standalone
+          test -z "$(ip -n "$ns" route show default)"
+          python3 verdict.py "$out" "$gateway"
+          END_FILE
+          cat > probes.py <<'END_FILE'
+          """Send only lab datagrams. Clients on the same LAN share the source port."""
+          import json, select, socket, sys, time
+
+          group,kind=sys.argv[1:]
+          if group=='AB':
+              hosts={'A':'192.0.2.2','B':'192.0.2.3'}
+              primary,alias='192.0.2.1','192.0.2.9'
+          else:
+              assert group=='C'
+              hosts={'C':'198.51.100.2'}
+              primary,alias='198.51.100.1','198.51.100.9'
+          bc='255.255.255.255'
+          probes=[bytes.fromhex('01000000'),bytes.fromhex('02080000')]
+
+          def run(port,local,targets):
+              peers={}
+              seen={name:[] for name in hosts}
+              for name,ip in hosts.items():
+                  s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+                  s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1)
+                  s.bind((ip,local))
+                  peers[s]=name
+              for i,target in enumerate(targets):
+                  payload=probes[i%2]
+                  for s in (reversed(peers) if i%2 else peers):
+                      assert s.sendto(payload,(target,port))==4
+                  replies={}
+                  deadline=time.monotonic()+0.5
+                  while len(replies)<len(peers):
+                      left=deadline-time.monotonic()
+                      if left<=0: break
+                      for s in select.select(list(peers),[],[],left)[0]:
+                          reply,addr=s.recvfrom(512)
+                          assert reply==payload and addr[1]==port and s not in replies, (reply,addr)
+                          replies[s]=addr[0]
+                  for s,name in peers.items():
+                      seen[name].append(replies.get(s,'timeout'))
+              for s in peers: s.close()
+              return seen
+
+          if kind=='published':
+              # Docker's unicast DNAT path and its limited-broadcast proxy path.
+              data={'unicast':run(10001,41111,[primary]*10),
+                    'broadcast':run(10001,41112,[bc]*10)}
+          else:
+              # Same binary on a second lab port without Docker DNAT. Exercise the
+              # proxy for both unicast and broadcast, including one reused client tuple.
+              assert kind=='standalone'
+              data={'alias':run(10011,41113,[alias]*2),
+                    'mixed':run(10011,41114,[bc,alias,primary,bc]),
+                    'reverse':run(10011,41115,[alias,bc,primary,alias])}
+          print(json.dumps(data))
+          END_FILE
+          cat > verdict.py <<'END_FILE'
+          """All counts come from the clients, the echo server or the traced proxy."""
+          import collections, json, re, sys
+          from pathlib import Path
+          folder=Path(sys.argv[1])
+          gateway=sys.argv[2]
+          mode=folder.name
+          stock=mode in ('installed','rebuilt')
+          def results(kind):
+              out=collections.defaultdict(dict)
+              for client in ('AB','C'):
+                  data=json.loads((folder/f'{kind}-{client}.json').read_text())
+                  for name,probes in data.items():
+                      out[name].update(probes)
+              return out
+          pub,extra=results('published'),results('standalone')
+          lines=[line for f in folder.glob('udp.trace.*') for line in f.read_text().splitlines()]
+          rx=[l for l in lines if 'recvmsg(' in l and 'IP_PKTINFO' in l and '255.255.255.255' in l]
+          tx=[l for l in lines if 'sendmsg(' in l and 'sin_port=htons(41112)' in l]
+          # Show both the header destination and the kernel's preferred local address,
+          # and the chosen outgoing source or absence of a control message.
+          for title,sample in [('recvmsg',rx),('sendmsg',tx)]:
+              print(title,'records',len(sample))
+              for addr in ('192.0.2.2','198.51.100.2'):
+                  print(next((l for l in sample if addr in l),'no matching record for '+addr))
+          if not tx or not rx:
+              print('Trace sample:',*[l for l in lines if 'msg(' in l and 'EAGAIN' not in l][:6],sep='\n')
+          def bad_source(l):
+              return bool(re.search(r'ipi_spec_dst=[^,}]*255\.255\.255\.255',l))
+          failed=sum('EINVAL' in l for l in tx)
+          success=sum(bool(re.search(r'=\s*4\s*$',l)) for l in tx)
+          invalid=sum(bad_source(l) and 'EINVAL' in l for l in tx)
+          print(f'Broadcast sends: total={len(tx)}, EINVAL={failed}, broadcast source with EINVAL={invalid}, returned 4 bytes={success}')
+          peers=[l.split()[1] for l in (folder/'peers').read_text().splitlines() if l.startswith('echo ')]
+          ips=collections.Counter(p.rsplit(':',1)[0] for p in peers)
+          print('Published backend peers',dict(ips),'unique gateway source ports',len({p for p in peers if p.startswith(gateway+':')}))
+          good=True
+          mixed_count=0
+          for key in 'ABC':
+              host='198.51.100.' if key=='C' else '192.0.2.'
+              normal=host+'1'
+              alias=host+'9'
+              uni=pub['unicast'][key]
+              bc=pub['broadcast'][key]
+              dual=extra['alias'][key]
+              print(f'{key}: unicast {uni.count(normal)}/10, broadcast {bc.count(normal)}/10 from {normal}, forced proxy unicast {dual.count(alias)}/2 from {alias}')
+              good &= uni==[normal]*10 and bc==['timeout' if stock else normal]*10 and dual==[alias]*2
+              for case,expect in [('mixed',[normal,alias,normal,normal]),('reverse',[alias,normal,normal,alias])]:
+                  seen=extra[case][key]
+                  mixed_count+=sum(a==b for a,b in zip(expect,seen))
+                  print(f'  {case} expected {expect} got {seen}')
+                  # Earlier modes intentionally retain the original client-only key.
+                  if mode=='separate': good &= seen==expect
+          print('Mixed source matches',mixed_count,'of 24')
+          assert len(peers)==60 and ips=={gateway:30,'192.0.2.2':10,'192.0.2.3':10,'198.51.100.2':10}, ips
+          assert len(rx)==30 and len(tx)==30, 'Expected 30 broadcast probes in each direction'
+          assert all('ipi_spec_dst' in l and ('192.0.2.1' in l or '198.51.100.1' in l) for l in rx)
+          assert all(l.count('255.255.255.255')>=1 for l in rx)
+          if stock:
+              assert invalid==30 and success==0, 'Stock EINVAL hypothesis was not established'
+          else:
+              assert failed==0 and success==30 and not any(map(bad_source,tx))
+              if mode=='route': assert all('IP_PKTINFO' not in l for l in tx)
+              else:
+                  assert all('ipi_spec_dst' in l and ('192.0.2.1' in l or '198.51.100.1' in l) for l in tx)
+          assert good, 'Unexpected client reply, timeout, or source'
+          print('VERIFIED',mode,'clients, backend and syscall evidence agree')
+          END_FILE
+      - name: Verify Docker 29.10.2 release and prepare clients
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          uname -smr
+          go version
+          if ! command -v strace >/dev/null; then
+            sudo apt-get -qq update
+            sudo apt-get -y -qq install --no-install-recommends strace
+          fi
+          strace -V | head -1
+          lab="$RUNNER_TEMP/udp29"
+          mkdir -p "$lab"
+          archive=docker-29.10.2.tgz
+          url="https://download.docker.com/linux/static/stable/$CPU/$archive"
+          (
+            cd "$lab"
+            curl --proto '=https' -fsS --retry 3 --max-time 120 -o "$archive.sha256" "$url.sha256"
+            curl --proto '=https' -fsS --retry 3 --max-time 180 -o "$archive" "$url"
+            digest=$(awk 'NR==1 {print $1}' "$archive.sha256")
+            [[ $digest =~ ^[0-9a-f]{64}$ ]]
+            printf '%s  %s\n' "$digest" "$archive" | sha256sum --check -
+            sha256sum "$archive"
+            tar --no-same-owner -xzf "$archive"
+            docker/dockerd --version
+            docker/docker-proxy --version
+            docker/docker --version
+            sha256sum docker/dockerd docker/docker-proxy
+            printf '%s\n' "$lab/docker/docker-proxy" > installed.path
+          )
+          CGO_ENABLED=0 GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local go build -trimpath -o "$lab/echo" echo.go
+          tar -C "$lab" -cf "$lab/echo.tar" echo
+      - name: Trace the unmodified Docker 29.10.2 Linux distribution
+        run: sudo bash lab.sh installed "$RUNNER_TEMP/udp29"
+      - name: Build unmodified and controlled Moby docker-v29.10.2 variants
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/udp29"
+          src="$lab/src"
+          test -x "$lab/docker/docker-proxy"
+          export CGO_ENABLED=0 GOWORK=off GOTOOLCHAIN=auto
+          mkdir -p "$src"
+          testdir="$PWD"
+          cd "$src"
+          git init -q
+          git fetch -q --no-tags --depth 1 https://github.com/moby/moby.git "$MOBY"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$MOBY"
+          echo "Moby v29.10.2 upstream $MOBY"
+          f=cmd/docker-proxy/udp_proxy_linux.go
+          test "$(git hash-object "$f")" = 8f63f0d5ca4b9058008afdb01756e5a1e03f218f
+          go version
+          for variant in rebuilt route preferred separate; do
+            git restore -- "$f"
+            if [[ "$variant" != rebuilt ]]; then
+              python3 "$testdir/alter.py" "$variant"
+              gofmt -w "$f"
+              test "$(git diff --name-only)" = "$f"
+              git diff --check
+              echo "$variant change from tagged source"
+              git diff --unified=1 -- "$f"
+            fi
+            mkdir -p "$lab/$variant"
+            go build -mod=vendor -trimpath -o "$lab/$variant/docker-proxy" ./cmd/docker-proxy
+            sha256sum "$lab/$variant/docker-proxy"
+          done
+      - name: Trace a clean upstream rebuild
+        if: ${{ !cancelled() }}
+        run: sudo bash lab.sh rebuilt "$RUNNER_TEMP/udp29"
+      - name: Omit the explicit source only for limited broadcast
+        if: ${{ !cancelled() }}
+        run: sudo bash lab.sh route "$RUNNER_TEMP/udp29"
+      - name: Use the incoming preferred IPv4 address for limited broadcast
+        if: ${{ !cancelled() }}
+        run: sudo bash lab.sh preferred "$RUNNER_TEMP/udp29"
+      - name: Separate cached flows by reply address for mixed destinations
+        if: ${{ !cancelled() }}
+        run: sudo bash lab.sh separate "$RUNNER_TEMP/udp29"
