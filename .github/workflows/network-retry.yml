@@ -1,0 +1,520 @@
+name: Check Network upgrade, offline retry and interrupted migration
+on:
+  push:
+    branches: [ci/check-app-reinstall]
+    paths: [.github/workflows/network-retry.yml]
+
+permissions: {}
+jobs:
+  upgrade:
+    name: ${{ matrix.arch }} / ${{ matrix.scenario }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        scenario: [online, offline, interrupted]
+        include:
+          - {arch: amd64, runner: ubuntu-24.04, cpu: x86_64}
+          - {arch: arm64, runner: ubuntu-24.04-arm, cpu: aarch64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      V5: cbbd1ccf0d5715afdeee5e619f748b5c82c6a952
+      CANDIDATE: eadb981ababc6606d6b5d4cfc399abba9cd84c8d
+      TARGET: 10.6.111-36015-1
+      ARCH: ${{ matrix.arch }}
+      CPU: ${{ matrix.cpu }}
+      SCENARIO: ${{ matrix.scenario }}
+    steps:
+      - name: Verify native runner and pinned source trees
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          echo "Native $ARCH ($CPU) - $SCENARIO"
+          docker version --format '{{.Server.Version}}'
+          fetch() {
+            git init -q "$1"
+            git -C "$1" fetch -q --depth=1 --no-tags "https://github.com/$2.git" "$3"
+            git -C "$1" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$1" rev-parse HEAD)" = "$3"
+          }
+          fetch old lemker/unifi-os-server "$V5"
+          fetch fixed "$GITHUB_REPOSITORY" "$CANDIDATE"
+          blob=60d3726a4a68a56c7c4692c7e2d2819409ce0eb0
+          test "$(git hash-object old/uos-entrypoint.sh)" = "e91ac8295c5e5fa5289a6a67eb766a8b9c34d67f"
+          test "$(git hash-object fixed/uos-entrypoint.sh)" = "$blob"
+          git -C fixed rev-parse HEAD
+          bash -n fixed/uos-entrypoint.sh
+          bash -n fixed/uos-network-version.sh
+          (cd fixed && python3 test-app-reinstall.py)
+          python3 -m venv "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check/bin/pip" install --disable-pip-version-check --only-binary=:all: -q pymongo==4.10.1 dnspython==2.7.0
+      - name: Build both Dockerfiles and verify image architectures
+        run: |
+          set -euo pipefail
+          for src in old fixed; do
+            docker build --network=none --platform "linux/$ARCH" --pull -q -t "upgrade:$src" "$src"
+            test "$(docker image inspect -f '{{.Architecture}}' "upgrade:$src")" = "$ARCH"
+            test "$(docker run --rm --network none --entrypoint dpkg "upgrade:$src" --print-architecture)" = "$ARCH"
+            docker run --rm --network none --entrypoint bash "upgrade:$src" -ec '
+              echo "UniFi OS version $APP_VERSION"
+              dpkg-query -W unifi
+              command -v mongod || true
+              command -v mongo || true
+            '
+          done
+          df -h / | tail -1
+      - name: Start a private v5 server and write a synthetic record to its Network database
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/lib.sh" <<'CONTENT'
+          set -Eeuo pipefail
+          server=migration-check
+          paths=(persistent var/log data srv var/lib/unifi var/lib/mongodb etc/rabbitmq/ssl)
+          mounts=()
+          for path in "${paths[@]}"; do
+            mounts+=(-v "upgrade-${path//\//-}:/$path")
+          done
+          offline() {
+            docker run --rm --network none "${mounts[@]}" --entrypoint /bin/bash upgrade:fixed -euc "$1"
+          }
+          inside() { docker exec "$server" "$@"; }
+          progress() {
+            inside dpkg-query -W -f 'unifi ${Status} ${Version}\n' unifi || true
+            inside systemctl show unifi -p SubState -p Result -p TimeoutStopUSec -p NRestarts 2>/dev/null || true
+            inside systemctl list-jobs --no-pager --no-legend | grep -E 'unifi[.]|unifi-|uos-|dpkg' | head -14 || true
+            inside ps -eo pid,ppid,stat,etimes,comm --no-headers | grep -Ei 'dpkg|java|mongo|systemctl|debconf|apt|unifi|package|uos|kill' | head -30 || true
+            inside journalctl -b -u unifi.service -u uos-reinstall-apps.service -u ubnt-dpkg-restore.service --no-pager 2>/dev/null |
+              grep -Eio 'start operation timed out|stop-sigterm timed out|timed out|failed with result|stopped unifi|stopping unifi|started unifi|Deferring Network [0-9.-]+ until [0-9.-]+ or newer is installed|deadlock|[a-z.-]+: failed|permission denied|download failed|unsupported|not found|lock held' | sort | uniq -c || true
+          }
+          confirm_network() {
+            local pid
+            for n in {1..50}; do
+              if inside systemctl is-active --quiet unifi &&
+                [[ "$(inside dpkg-query -W -f '${Status}' unifi)" = "install ok installed" ]] &&
+                [[ "$(package)" = "$TARGET" ]] &&
+                inside bash -ec '
+                  pid=$(systemctl show unifi -p MainPID --value)
+                  test "$pid" -gt 1
+                  test "$(cat /proc/"$pid"/comm)" = java
+                  ss -lnt | grep -q ":8080 "
+                  ss -lnt | grep -q ":8443 "
+                  systemctl is-active --quiet unifi-core
+                  systemctl is-active --quiet nginx
+                ' &&
+                [[ "$(inside curl -fsS --max-time 4 -o /dev/null -w '%{http_code}' http://127.0.0.1/api/ping)" = 204 ]] &&
+                [[ "$(curl --noproxy '*' -fkSs --max-time 4 -o /dev/null -w '%{http_code}' https://192.0.2.10/ 2>/dev/null)" = 200 ]]; then
+                pid=$(inside systemctl show unifi -p MainPID --value)
+                inside runuser -u unifi -- bash -ec '
+                  sockets=$(ss -lntp)
+                  for port in 8080 8443; do
+                    grep -F ":$port " <<<"$sockets" | grep -F "pid=$1," >/dev/null
+                  done
+                ' shell "$pid" || return 1
+                echo "Installed $TARGET. Network service JVM owns both 8080 and 8443. Ping 204 and HTTPS 200."
+                return 0
+              fi
+              sleep 4
+            done
+            echo 'Network service or installed package unavailable'
+            return 1
+          }
+          diagnose() {
+            trap - ERR
+            progress
+            trace_version || true
+            inside dpkg-query -W unifi || true
+            echo "::error::Upgrade failed at line $1 in $SCENARIO on $ARCH"
+            docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}' "$server" 2>/dev/null || true
+            docker logs "$server" 2>&1 | grep -E '^(Migrat|Moving UniFi|UniFi Network data|Setting APP_VERSION|Setting FIRMWARE_PLATFORM|Failed to save|Cannot determine|Deferring Network)' | tail -15 || true
+            inside systemctl --failed --no-pager --no-legend 2>/dev/null | awk '{print $1,$2,$3,$4}' || true
+            inside systemctl show uos-reinstall-apps.service -p Result -p ActiveState -p ExecMainStatus -p LoadState 2>/dev/null || true
+            inside bash -c 'for f in /persistent/.migrated60-apps /persistent/.migrated60-apps.failed /run/ci-attempts; do
+              if [[ -f "$f" && ! -L "$f" ]]; then echo "Fixture $f"; grep -E "^unifi=[0-9.-]+$" "$f"; fi
+            done' 2>/dev/null || true
+            inside systemctl is-active unifi-core unifi nginx postgresql rabbitmq-server 2>/dev/null || true
+            inside bash -c '
+              for d in /var/lib/unifi/db /data/unifi/data/db /persistent/.config/version /persistent/.migrated60; do
+                test ! -e "$d" || echo "Present $d"
+              done
+                for file in /var/lib/unifi/system.properties /data/unifi/data/system.properties; do
+                  if test -f "$file"; then
+                    grep -E "^is_default=(true|false)$" "$file" || echo "Setup flag absent"
+                  fi
+                done
+              ss -lnt | grep -E ":(27017|27117|8443|8080|443) " | awk "{print \$4}" || true
+                for log in /usr/lib/unifi/logs/server.log /var/log/unifi/server.log /data/unifi/logs/server.log; do
+                  if test -r "$log"; then
+                    echo "Application startup indicators"
+                    grep -Eoi "factory reset|isDefault|not configured|db repair|drop database|dropDatabase|resetting database|db migration|database migration|initializing database|restoring backup|reset to default|migrating database|unconfigured|Invalid featureCompatibilityVersion" "$log" | sort | uniq -c || true
+                    break
+                  fi
+                done
+              for u in http://127.0.0.1/api/ping https://127.0.0.1:8443/status https://127.0.0.1/; do
+                curl -ks --max-time 4 -o /dev/null -w "HTTP %{http_code} " "$u" || true
+              done
+            ' 2>/dev/null || true
+          }
+          package() { inside dpkg-query -W -f '${Version}' unifi; }
+          trace_version() {
+            inside bash -c '
+              for f in /usr/lib/unifi/logs/server.log /var/log/unifi/server.log /data/unifi/logs/server.log; do
+                if [[ -r "$f" ]]; then
+                  grep -Eio "We do not support upgrading from [0-9.]+|DB version [(0-9.)]+ different from Runtime Version[(0-9.) ]+|Version [0-9.]+ has changed to [0-9.]+" "$f" | sort -u | tail -8
+                  break
+                fi
+              done
+            ' 2>/dev/null
+          }
+          verify_cache() {
+            inside bash -ec '
+              dir=/persistent/dpkg/$1
+              grep -qx unpack "$dir/actions/unifi"
+              for file in "$dir"/packages/unifi_*.deb; do
+                if [[ "$(dpkg-deb -f "$file" Version)" = "$2" ]]; then exit 0; fi
+              done
+              exit 1
+            ' bash "$1" "$TARGET"
+            echo "$1 cache contains the $TARGET archive and unpack action"
+          }
+          trap 'diagnose $LINENO' ERR
+          start() {
+            local image=$1
+            shift
+            docker run -d --name "$server" --network migration-test --ip 192.0.2.10 \
+              --cgroupns host --cap-add NET_ADMIN --cap-add NET_RAW --pids-limit 65536 \
+              --add-host host.docker.internal:host-gateway --add-host host.containers.internal:host-gateway \
+              -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run:exec --tmpfs /run/lock \
+              --tmpfs /tmp:exec --tmpfs /var/lib/journal --tmpfs /var/opt/unifi/tmp:size=64m \
+              -e UOS_SYSTEM_IP=192.0.2.1 "${mounts[@]}" "$@" "upgrade:$image" >/dev/null
+          }
+          up() {
+            local started=$SECONDS
+            start "$@"
+            inside sh -ec 'if ! ip -4 route show default | grep -q .; then ip route add default via 192.0.2.254 dev eth0; fi'
+            until inside bash -ec '
+              systemctl is-active --quiet unifi-core
+              systemctl is-active --quiet unifi
+              systemctl is-active --quiet nginx
+                test "$(curl -fsS --max-time 4 -o /dev/null -w "%{http_code}" http://127.0.0.1/api/ping)" = 204
+                ss -lnt | grep -q ":8080 "
+                ss -lnt | grep -q ":8443 "
+              ' >/dev/null 2>&1 && [[ "$(curl --noproxy '*' -fkSs --max-time 4 -o /dev/null -w '%{http_code}' https://192.0.2.10/ 2>/dev/null)" = 200 ]]; do
+              if [[ "$(docker inspect -f '{{.State.Running}}' "$server")" != true ]] || (( SECONDS - started > 260 )); then
+                return 1
+              fi
+              sleep 4
+            done
+            echo "$1 Core, Network service and listeners, nginx, ping (204) and HTTPS (200) ready after $((SECONDS-started))s"
+            inside test -s /data/uos_uuid
+          }
+          stop() {
+            docker stop --time 110 "$server" >/dev/null
+            test "$(docker inspect -f '{{.State.ExitCode}}' "$server")" != 137
+            docker rm -v "$server" >/dev/null
+          }
+          db() {
+            local pid
+            pid=$(docker inspect -f '{{.State.Pid}}' "$server")
+            test "$pid" -gt 1
+            sudo nsenter --net --target "$pid" -- "$RUNNER_TEMP/check/bin/python" -u "$RUNNER_TEMP/db.py" "$1"
+          }
+          snapshot() {
+            local src=$1 phase=$2
+            docker run -d --stop-signal SIGTERM --network none --name "$server" -v "$src:/snapshot:ro" --entrypoint /bin/bash upgrade:fixed -ec '
+              mkdir -p /tmp/unifi/db
+              cp -a "/snapshot/$1/." /tmp/unifi/db/
+              exec /usr/bin/mongod --dbpath /tmp/unifi/db --bind_ip 127.0.0.1 --port 27117
+            ' bash "$3" >/dev/null
+            for n in {1..30}; do
+              if inside bash -c 'ss -lnt | grep -q ":27117 "' 2>/dev/null; then break; fi
+              sleep 1
+            done
+            db "$phase"
+            stop
+          }
+          identity() { inside sha256sum /data/uos_uuid; }
+          CONTENT
+          cat > "$RUNNER_TEMP/db.py" <<'CONTENT'
+          import sys
+          from pathlib import Path
+          from pymongo import MongoClient
+          from pymongo.errors import PyMongoError
+
+          def check(phase):
+              record = {'_id': 'upgrade-probe', 'value': 'synthetic-v5-record', 'count': 42}
+              for port in (27117, 27017):
+                  try:
+                      with MongoClient('127.0.0.1', port, directConnection=True, serverSelectionTimeoutMS=1600,
+                                       connectTimeoutMS=1300, socketTimeoutMS=5000) as client:
+                          dbpath = client.admin.command('getCmdLineOpts')['parsed']['storage']['dbPath'].rstrip('/')
+                          if not dbpath.endswith('/db') or 'unifi' not in dbpath:
+                              print('Skipped unrelated DB path')
+                              continue
+                          if 'ace' not in client.list_database_names():
+                              print('Network DB not initialised yet')
+                              continue
+                          print(phase, 'Network storage', dbpath, 'MongoDB', client.server_info()['version'],
+                                'engine', client.admin.command('serverStatus')['storageEngine']['name'], flush=True)
+                          data = client.ace.get_collection('migration_ci_probe')
+                          control = client.migration_control.records
+                          if phase == 'seed':
+                              data.insert_one(record)
+                              control.insert_one(record)
+                              assert client.admin.command('fsync')['ok'] == 1
+                              print('Persisted both records with MongoDB fsync')
+                          site = client.ace.site.find_one({'name': 'default'}, {'_id': 1})
+                          key = Path(__file__).with_name('site')
+                          if phase == 'seed' and site:
+                              key.write_text(str(site['_id']))
+                          same = bool(site and key.exists() and key.read_text() == str(site['_id']))
+                          valid = data.find_one({'_id': record['_id']}) == record
+                          intact = control.find_one({'_id': record['_id']}) == record
+                          print('Network collections', len(client.ace.list_collection_names()), 'site exists', bool(site),
+                                'original site', same, 'Network marker', valid, 'control DB marker', intact, flush=True)
+                          if not valid or not intact or not same:
+                              raise SystemExit('Network record, default site or control record missing or changed')
+                          print(phase, 'Network DB on', port, 'synthetic record verified')
+                          return
+                  except PyMongoError as exc:
+                      print(port, type(exc).__name__)
+              raise SystemExit('Network database unavailable')
+
+          check(sys.argv[1])
+          CONTENT
+          source "$RUNNER_TEMP/lib.sh"
+          docker network create --subnet 192.0.2.0/24 --gateway 192.0.2.1 migration-test >/dev/null
+          up old
+          inside bash -ec 'readlink -f /usr/lib/unifi/data/db; test /usr/lib/unifi/data/db -ef /var/lib/unifi/db'
+          inside test -d /var/lib/unifi/db
+          inside test ! -e /data/unifi/data
+          inside test ! -e /persistent/.migrated60
+          inside grep -qx 'system_ip=192.0.2.1' /var/lib/unifi/system.properties
+          db seed
+          identity > "$RUNNER_TEMP/uuid"
+          inside bash -ec 'printf "legacy fixture\n" > /var/lib/unifi/ci-retained; chown unifi:unifi /var/lib/unifi/ci-retained'
+          stop
+          snapshot upgrade-var-lib-unifi offline-v5 db
+          # A factory-default v5 installation reinitialises the Network database even
+          # on a v5-to-v5 restart. Model a configured site on the stopped test volume.
+          # Leave MongoDB, the entrypoints and all application binaries unchanged.
+          offline '
+            cfg=/var/lib/unifi/system.properties
+            test -s "$cfg"
+            if grep -q "^is_default=" "$cfg"; then
+              grep -E "^is_default=(true|false)$" "$cfg"
+              sed -i "s/^is_default=.*/is_default=false/" "$cfg"
+            else
+              echo "No existing is_default flag in fresh v5"
+              printf "\nis_default=false\n" >> "$cfg"
+            fi
+            test "$(grep -cx is_default=false "$cfg")" = 1
+            echo "Configured Network test fixture on the stopped v5 volume"
+          '
+      - name: Install Network 10.6.111 from the normal catalogue on v5 and verify the database
+        run: |
+          set -Eeuo pipefail
+          source "$RUNNER_TEMP/lib.sh"
+          up old
+          db control-v5
+          test "$(package)" = 10.5.67-35187-1
+          if ! timeout 600 docker exec "$server" uos runnable install unifi --version "$TARGET" > "$RUNNER_TEMP/update.log" 2>&1; then
+            grep -Eio 'not found|unknown argument|unsupported|invalid value|timed out|failed to download|connection refused|forbidden|service unavailable|[0-9]{2}\.[0-9]+\.[0-9]+-[0-9]+-[0-9]+' "$RUNNER_TEMP/update.log" | sort -u | head -10 || true
+            if grep -qi 'not found' "$RUNNER_TEMP/update.log"; then
+              echo "Retrying via default release. The exact version remains mandatory."
+              timeout 600 docker exec "$server" uos runnable install unifi > "$RUNNER_TEMP/update.log" 2>&1
+              inside dpkg-query -W unifi
+              test "$(package)" = "$TARGET"
+            else
+              echo "::error::Could not obtain the exact version. No upgrade conclusion."
+              exit 1
+            fi
+          fi
+          # Give the service time to restart and verify that the new package was cached.
+          for attempt in {1..60}; do
+            if [[ "$(package)" = "$TARGET" ]] && inside systemctl is-active --quiet unifi &&
+              inside bash -ec 'ss -lnt | grep -q ":8443 "; ss -lnt | grep -q ":8080 "' &&
+              verify_cache bullseye 2>/dev/null; then break; fi
+            sleep 4
+          done
+          test "$(package)" = "$TARGET"
+          verify_cache bullseye
+          test "$(identity)" = "$(cat "$RUNNER_TEMP/uuid")"
+          db after-real-install
+          stop
+          snapshot upgrade-var-lib-unifi offline-updated-v5 db
+          # Make sure v5 itself can restore this exact package before testing v6.
+          up old
+          test "$(package)" = "$TARGET"
+          verify_cache bullseye
+          test "$(identity)" = "$(cat "$RUNNER_TEMP/uuid")"
+          db recreate-updated-v5
+          inside bash -ec 'grep -Eq "^[^.]+\.[^.]+\.v?5\." /persistent/.config/version; test ! -e /persistent/.migrated60'
+          stop
+      - name: Exercise first boot and check the saved upgrade and database before retry
+        run: |
+          set -Eeuo pipefail
+          source "$RUNNER_TEMP/lib.sh"
+          if [[ "$SCENARIO" = online ]]; then
+            echo 'The next step will run the first boot without a fault.'
+            exit 0
+          fi
+          # Hash the actual database files on the stopped v5 volume. Do not compare
+          # paths, ownership or timestamps, which change during the move to /data.
+          hash_db() {
+            docker run --rm --network none --entrypoint /bin/bash -v "$1:/snapshot:ro" upgrade:fixed -euc '
+              set -o pipefail
+              cd "/snapshot/$1"
+              find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+            ' bash "$2" > "$RUNNER_TEMP/$3"
+            test -s "$RUNNER_TEMP/$3"
+          }
+          hash_db upgrade-var-lib-unifi db original-db
+          worker=uos-reinstall-apps.service
+          guard=/run/systemd/system/unifi.service.d/70-uos-migration.conf
+          queue=/persistent/.migrated60-apps
+          fault="$RUNNER_TEMP/fault.conf"
+          case "$SCENARIO" in
+            offline)
+              docker network rm migration-test >/dev/null
+              docker network create --internal --subnet 192.0.2.0/24 --gateway 192.0.2.1 migration-test >/dev/null
+              test "$(docker network inspect -f '{{.Internal}}' migration-test)" = true
+              # Keep a bounded wait if the real catalogue client retries indefinitely.
+              printf '%s\n' '[Service]' 'TimeoutStartSec=150s' > "$fault"
+              ;;
+            interrupted)
+              # Hold the real worker before its first install. No package files or
+              # application data are changed by this fixture.
+              printf '%s\n' '[Service]' 'ExecStartPre=/usr/bin/touch /run/ci-before-install' 'ExecStartPre=/bin/sleep 300' > "$fault"
+              ;;
+            *) exit 1 ;;
+          esac
+          chmod 644 "$fault"
+          start fixed -v "$fault:/etc/systemd/system/$worker.d/90-ci-fault.conf:ro"
+          if [[ "$SCENARIO" = offline ]]; then
+            # A default route lets the test service discover its LAN interface.
+            # The --internal bridge still has no external route.
+            inside sh -ec 'if ! ip -4 route show default | grep -q .; then ip route add default via 192.0.2.254 dev eth0; fi'
+          fi
+          for attempt in {1..100}; do
+            state=$(inside systemctl show "$worker" -p ActiveState --value 2>/dev/null || true)
+            if [[ "$SCENARIO" = offline && "$state" = failed ]]; then break; fi
+            if [[ "$SCENARIO" = interrupted && "$state" = activating ]] &&
+                inside test -f /run/ci-before-install; then break; fi
+            test "$(docker inspect -f '{{.State.Running}}' "$server")" = true
+            if (( attempt % 10 == 0 )); then echo "Waiting for $SCENARIO fault, worker $state"; progress; fi
+            sleep 3
+          done
+          inside systemctl show "$worker" -p ActiveState -p Result -p ExecMainStatus -p ExecMainStartTimestampMonotonic
+          if [[ "$SCENARIO" = offline ]]; then
+            test "$state" = failed
+            test "$(inside systemctl show "$worker" -p ExecMainStartTimestampMonotonic --value)" -gt 0
+            result=$(inside systemctl show "$worker" -p Result --value)
+            [[ "$result" = exit-code || "$result" = timeout ]]
+            echo "Real offline worker result $result" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            test "$state" = activating
+            inside test -f /run/ci-before-install
+            test "$(inside systemctl show "$worker" -p ExecMainStartTimestampMonotonic --value)" = 0
+          fi
+          test "$(package)" = 10.6.109-36013-1
+          inside test -f /persistent/.migrated60
+          inside test ! -e /persistent/dpkg/bullseye
+          inside test -s "$guard"
+          inside systemctl show unifi -p DropInPaths --value | grep -F -- "$guard"
+          test "$(inside cat "$queue")" = "unifi=$TARGET"
+          # Explicitly request a start too, since the automatic attempt may have
+          # completed before journald was available. Both must leave the DB untouched.
+          inside systemctl start unifi.service || true
+          inside systemctl show unifi -p ExecCondition -p Result -p ActiveState -p MainPID -p ExecMainStartTimestampMonotonic
+          test "$(inside systemctl show unifi -p ActiveState --value)" = inactive
+          test "$(inside systemctl show unifi -p MainPID --value)" = 0
+          test "$(inside systemctl show unifi -p ExecMainStartTimestampMonotonic --value)" = 0
+          if ! inside systemctl show unifi -p ExecCondition --value | grep -Eq 'status=1([ /;}]|$)' &&
+             [[ "$(inside systemctl show unifi -p Result --value)" != exec-condition ]]; then
+            inside journalctl -b -u unifi.service --no-pager | grep -F "Deferring Network 10.6.109-36013-1 until $TARGET or newer is installed"
+          fi
+          test "$(identity)" = "$(cat "$RUNNER_TEMP/uuid")"
+          if [[ "$SCENARIO" = interrupted ]]; then
+            inside test -e /run/ci-before-install
+            docker kill --signal KILL "$server" >/dev/null
+            test "$(docker inspect -f '{{.State.ExitCode}}' "$server")" = 137
+            docker rm -v "$server" >/dev/null
+          else
+            stop
+            docker network rm migration-test >/dev/null
+            docker network create --subnet 192.0.2.0/24 --gateway 192.0.2.1 migration-test >/dev/null
+          fi
+          test "$(offline 'cat /persistent/.migrated60-apps')" = "unifi=$TARGET"
+          hash_db upgrade-data unifi/data/db migrated-db
+          cmp "$RUNNER_TEMP/original-db" "$RUNNER_TEMP/migrated-db"
+          echo "$SCENARIO on $ARCH preserved the versioned retry and $(wc -l < "$RUNNER_TEMP/migrated-db") database files byte for byte. Network was skipped." | tee -a "$GITHUB_STEP_SUMMARY"
+          snapshot upgrade-data "before-retry-$SCENARIO" unifi/data/db
+      - name: Verify the real install, then recreate offline from the Trixie cache
+        run: |
+          set -Eeuo pipefail
+          source "$RUNNER_TEMP/lib.sh"
+          guard=/run/systemd/system/unifi.service.d/70-uos-migration.conf
+          test "$(docker network inspect -f '{{.Internal}}' migration-test)" = false
+          for phase in upgrade offline-recreate; do
+            if [[ "$phase" = offline-recreate ]]; then
+              docker network rm migration-test >/dev/null
+              docker network create --internal --subnet 192.0.2.0/24 --gateway 192.0.2.1 migration-test >/dev/null
+              test "$(docker network inspect -f '{{.Internal}}' migration-test)" = true
+            fi
+            if [[ "$phase" = upgrade ]]; then
+              started=$SECONDS
+              start fixed
+              for attempt in {1..90}; do
+                state=$(inside systemctl show uos-reinstall-apps.service -p ActiveState --value 2>/dev/null || true)
+                if [[ "$state" = failed ]]; then diagnose "$LINENO"; exit 1; fi
+                if [[ "$state" = inactive ]] && inside test -f /persistent/.migrated60 &&
+                    inside test ! -e /persistent/.migrated60-apps &&
+                    [[ "$(inside systemctl show uos-reinstall-apps.service -p ExecMainStatus --value)" = 0 ]]; then
+                  break
+                fi
+                if (( attempt % 6 == 2 )); then
+                  echo "After $((SECONDS-started))s reinstall worker is $state"
+                  progress
+                fi
+                sleep 5
+              done
+              echo "Reinstall check at $((SECONDS-started))s"
+              progress
+              test "$state" = inactive
+              inside test -s "$guard"
+              inside systemctl show unifi -p ExecCondition -p Result -p MainPID
+              inside systemctl show unifi -p DropInPaths --value | grep -F -- "$guard"
+              inside systemctl show uos-reinstall-apps.service -p Result -p ExecMainStatus -p ExecMainStartTimestampMonotonic
+              test "$(inside systemctl show uos-reinstall-apps.service -p ExecMainStartTimestampMonotonic --value)" -gt 0
+              test "$(inside systemctl show uos-reinstall-apps.service -p Result --value)" = success
+            else
+              up fixed
+              inside test ! -e /etc/systemd/system/uos-reinstall-apps.service
+              inside test ! -e "$guard"
+            fi
+            confirm_network
+            inside test ! -e /persistent/.migrated60-apps
+            inside test -f /persistent/.migrated60
+            inside test ! -e /persistent/dpkg/bullseye
+            test "$(package)" = "$TARGET"
+            verify_cache trixie
+            test "$(identity)" = "$(cat "$RUNNER_TEMP/uuid")"
+            inside grep -qx 'system_ip=192.0.2.1' /data/unifi/data/system.properties
+            inside grep -qx 'legacy fixture' /data/unifi/data/ci-retained
+            inside systemctl is-active --quiet unifi
+            trace_version
+            db "$phase"
+            stop
+            snapshot upgrade-data "snapshot-$phase" unifi/data/db
+            echo "Passed $phase with $TARGET on $ARCH ($SCENARIO). Same site, identity and two database records." | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Remove this job's test resources
+        if: always()
+        run: |
+          docker rm -fv migration-check >/dev/null 2>&1 || true
+          docker network rm migration-test >/dev/null 2>&1 || true
+          for v in persistent data var-log srv var-lib-unifi var-lib-mongodb etc-rabbitmq-ssl; do
+            if docker volume inspect "upgrade-$v" >/dev/null 2>&1; then docker volume rm "upgrade-$v" >/dev/null; fi
+          done
+          rm -f "$RUNNER_TEMP/update.log"
