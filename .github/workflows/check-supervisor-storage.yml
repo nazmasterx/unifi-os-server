@@ -199,6 +199,8 @@ jobs:
               if p.returncode == 0 and obj.get("result") == "ok":
                   return obj.get("data") or {}
               if optional:
+                  if args[0] in {"supervisor","core","jobs"} and inspect("{{.State.Running}}","hassio_cli")=="true":
+                      print("CLI status",args[0],p.returncode, "result",obj.get("result"),"response length",len(p.stdout), "stderr length",len(p.stderr))
                   return None
               print("Supervisor operation failed:", *args[:2])
               print(brief(obj.get("message","") or p.stderr or p.stdout))
@@ -231,22 +233,31 @@ jobs:
                       "-u",str(temp/"db.py"),phase],check=True,timeout=60)
 
           def sup_ready():
-              info = ha("supervisor","info",optional=True)
-              if not info or info.get("version") != os.environ["SUP_VERSION"]:
-                  return False
+              info = ha("supervisor","info",optional=True) or {}
               core = ha("core","info",optional=True) or {}
               jobs = ha("jobs","info",optional=True)
-              if not jobs or any(j.get("name")=="home_assistant_core_install" and not j.get("done")
-                                 for j in jobs.get("jobs",[])):
+              ver, control = core.get("version"), info.get("version")
+              busy = jobs is None or any(j.get("name")=="home_assistant_core_install" and not j.get("done")
+                                          for j in jobs.get("jobs",[]))
+              up = inspect("{{.State.Running}}","homeassistant") == "true"
+              # A new instance has no account. Check a JSON API designed for this state.
+              raw = run("curl","--noproxy","*","--max-time","5","-s","-w","\\n%{http_code}",
+                        "http://127.0.0.1:8123/api/onboarding",optional=True)
+              body,_,code = raw.rpartition("\n")
+              try:
+                  status = json.loads(body)
+              except ValueError:
+                  status = None
+              live = code=="200" and isinstance(status,list) and any(
+                  isinstance(row,dict) and "step" in row and "done" in row for row in status)
+              state = (control,ver,up,busy,code if code.isdigit() else "-",live)
+              if state != getattr(sup_ready,"state",None):
+                  print("Supervisor / Core / running / install pending / onboarding HTTP / valid JSON:", *state)
+                  sup_ready.state = state
+              if not up or not ver or ver=="landingpage" or busy or not live or not control:
                   return False
-              ver = core.get("version")
-              if not ver or ver == "landingpage" or inspect("{{.State.Running}}","homeassistant") != "true":
-                  return False
-              code=run("curl","--noproxy","*","--max-time","5","-s","-o","/dev/null","-w","%{http_code}",
-                       "http://127.0.0.1:8123/api/",optional=True)
-              if code not in {"200","401"}:
-                  return False
-              print("Supervisor",info["version"],"Home Assistant Core",ver,"Core API",code)
+              require(str(control).lstrip("v")==os.environ["SUP_VERSION"],"Unexpected Supervisor release")
+              print("Supervisor",control,"Home Assistant Core",ver,"Core API",code)
               return True
 
           def app_info():
@@ -341,12 +352,14 @@ jobs:
               return out
 
           def launch():
-              wait("Supervisor and Home Assistant Core",sup_ready,720)
+              wait("Supervisor and Home Assistant Core",sup_ready,410)
               require(ha("network","info") is not None,"Supervisor network API")
+              print("Supervisor network API available")
               ha("store","reload")
               print("Installing v5 through Supervisor's local app builder")
               ha("apps","install",slug)
               info = app_info()
+              print("Installed version",version(info),"local build",info.get("build"))
               require(version(info)==v5 and info["build"],"Supervisor did not install local v5")
               ha("apps","start",slug)
               ready("old","seed")
@@ -402,6 +415,7 @@ jobs:
               ha("store","reload")
               wait("Store advertises the v6 update",lambda:version(app_info(),"version_latest")==v6,90)
               require(app_info().get("update_available"),"No v6 upgrade offered")
+              print("Installing v6 through Supervisor")
               ha("apps","update",slug)
               require(version(app_info())==v6,"Installed version did not advance")
               if route=="recovery":
@@ -450,6 +464,10 @@ jobs:
                   for line in recent[-18:]:
                       print(brief(line))
               print("Supervisor/Core and app state")
+              try:
+                  sup_ready()
+              except (Exception, SystemExit):
+                  print("Unready Supervisor or Core")
               for args in [("supervisor","info"),("core","info"),("apps","info",slug)]:
                   info=ha(*args,optional=True) or {}
                   print(args[0],{k:info.get(k) for k in ("state","version","version_latest","healthy","build","watchdog")})
