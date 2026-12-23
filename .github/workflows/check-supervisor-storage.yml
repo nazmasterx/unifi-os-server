@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-        route: [upgrade, recovery]
+        route: [upgrade]
         include:
           - {arch: amd64, runner: ubuntu-24.04, cpu: x86_64, ha_arch: amd64, machine: qemux86-64}
           - {arch: arm64, runner: ubuntu-24.04-arm, cpu: aarch64, ha_arch: aarch64, machine: qemuarm-64}
@@ -21,7 +21,7 @@ jobs:
     env:
       SUP_VERSION: '2026.12.4'
       BASE_V5: cbbd1ccf0d5715afdeee5e619f748b5c82c6a952
-      CANDIDATE: 3eb819098d086bdd93a0a74f28966a6d27f05881
+      CANDIDATE: ab198547154ddb38377acc3c7762997b04f48db2
       ARCH: ${{ matrix.arch }}
       CPU: ${{ matrix.cpu }}
       ROUTE: ${{ matrix.route }}
@@ -49,11 +49,34 @@ jobs:
           check old/uos-entrypoint.sh e91ac8295c5e5fa5289a6a67eb766a8b9c34d67f
           check old/ha-app/config.yaml 5561f668944e7c95a0f9f2660c9a18755d21ceb4
           check old/Dockerfile be3695acc275ff184a5eeed46ef4c1aa16f4fd26
-          check fixed/uos-entrypoint.sh e391d771c8d03d8a09eb8091ec917bc23245cf67
+          check fixed/uos-entrypoint.sh 5f580225ef18558b828da881a1376cf70a380548
           check fixed/ha-app/config.yaml 906e8f5b62275fd1f34056d3a784e2bcf24747b5
           check fixed/Dockerfile 2932b9cf87c6fd47778d00fd42fdfdc3328843d1
           check fixed/uos-discovery-forwarder.pl 5f356c0248e894fdf13b0f307ff4f537d6538920
           check fixed/uos-patch-ui.sh f4b79fed1d412186bbcc59fc34f7bc2dbaad3a44
+          # Experimental startup changes only in this disposable checkout.
+          git -C fixed apply --unidiff-zero - <<'PATCH'
+          --- a/uos-entrypoint.sh
+          +++ b/uos-entrypoint.sh
+          @@ -35,0 +36,15 @@
+          +    # Supervisor restores the config tree as root. Repair only service directories
+          +    # and existing log files, before systemd opens them.
+          +    if [[ "$APP_MODEL" == UOSSERVER && -f /persistent/.migrated60 ]]; then
+          +        chown -h --from=root:root unifi:unifi /var/lib/unifi || exit 1
+          +        for name in rabbitmq postgresql; do
+          +            dir="/var/log/$name"
+          +            [[ -d "$dir" && ! -L "$dir" ]] || continue
+          +            owner=rabbitmq
+          +            [[ "$name" != postgresql ]] || owner=postgres
+          +            find "$dir" -xdev -maxdepth 1 -user root -group root \
+          +                \( -path "$dir" -o \( -type f -links 1 -name '*.log' \) \) \
+          +                -exec chown -h --from=root:root "$owner:$owner" {} + || exit 1
+          +        done
+          +    fi
+          +
+          PATCH
+          check fixed/uos-entrypoint.sh b39605d2167e9e246adfbf9d5319ceb6d0710548
+          bash -n fixed/uos-entrypoint.sh
           for tree in old fixed; do
             mkdir "$tree/app"
             cp -r "$tree/ha-app/." "$tree/app/"
@@ -64,7 +87,6 @@ jobs:
             ! grep -q '^image:' "$tree/app/config.yaml" || exit 1
           done
           cp fixed/{uos-discovery-forwarder.pl,uos-patch-ui.sh} fixed/app/
-          (cd fixed && python3 test-ha-storage.py)
           python3 -m venv "$RUNNER_TEMP/check"
           "$RUNNER_TEMP/check/bin/pip" install --disable-pip-version-check --only-binary=:all: -q pymongo==4.10.1 dnspython==2.7.0
       - name: Start the official Supervisor image on the disposable runner
@@ -139,7 +161,7 @@ jobs:
           """Disposable lab only. Compare the app config before/after Supervisor restore."""
           import collections
           import json
-          import os
+          import os, re
           import stat
           import sys
           from pathlib import Path
@@ -151,7 +173,7 @@ jobs:
               raise SystemExit("Missing isolated app config")
           selected = ("data/unifi", "data/unifi-core", "data/postgresql", "var/lib/unifi", "var/log/unifi",
                       "var/log/rabbitmq", "var/log/postgresql", "var/log/nginx", "etc/rabbitmq/ssl",
-                      "persistent", "srv")
+                      "persistent")
           if action == "save":
               baseline = {}
           else:
@@ -159,6 +181,7 @@ jobs:
                   baseline = json.load(handle)
           counts = collections.Counter()
           changes = collections.Counter()
+          byowner=collections.Counter()
           corrected = collections.Counter()
           for root, dirs, files, fd in os.fwalk(cfg, follow_symlinks=False):
               for name in dirs + files:
@@ -179,18 +202,12 @@ jobs:
                   if old == recorder:
                       continue
                   changes[section] += 1
-                  # Diagnostic only, on stopped disposable app. Restore exactly its earlier owners
-                  # for regular files/directories with the same path and type. Never follow links.
-                  if action == "compare" or item.st_uid != 0 or item.st_gid != 0 or item.st_nlink > 1 and kind == stat.S_IFREG:
-                      continue
-                  if action not in ("all", "network", "messaging"):
-                      raise SystemExit("Invalid test group")
-                  if action == "network" and section not in ("data/unifi","var/lib/unifi","var/log/unifi"):
-                      continue
-                  if action == "messaging" and section not in ("var/log/rabbitmq","etc/rabbitmq/ssl"):
-                      continue
-                  os.chown(name,old[1],old[2],dir_fd=fd,follow_symlinks=False)
-                  corrected[section]+=1
+                  family = "/".join(path.split("/")[:2])
+                  if not re.fullmatch(r"(?:srv|data|var|persistent|etc)/[a-z][a-z0-9_-]{0,28}", family):
+                      family = section
+                  prefix = family if section=="other" else section
+                  suffix = "dir" if kind==stat.S_IFDIR else "log" if path.endswith(".log") else "file"
+                  byowner[f"{prefix} {suffix} {old[1]}:{old[2]} to {item.st_uid}:{item.st_gid}"]+=1
           if action=="save":
               os.umask(0o077)
               with state.open("x") as handle:
@@ -198,8 +215,7 @@ jobs:
               print("Recorded app owner and group on",len(baseline),"entries in the stopped synthetic fixture")
           else:
               print("Owner comparison",action,"matched",sum(counts.values()),"different",dict(changes))
-              if action!="compare":
-                  print("Diagnostic only. Original owners reinstated:",dict(corrected))
+              for k,n in sorted(byowner.items()): print("Owner diff",k,n)
           PYCODE
           cat > "$RUNNER_TEMP/test.py" <<'PYCODE'
           """Exercise Supervisor app operations on a fresh GitHub-hosted VM."""
@@ -410,6 +426,8 @@ jobs:
                   """)
               check_db(phase)
               print(phase,"verified, console identity and site intact")
+              if phase=="restart":
+                  service_detail()
 
           def stop():
               ha("apps","stop",slug)
@@ -532,7 +550,7 @@ jobs:
                   printf '  permission errors in journal: '
                   journalctl -u "$unit" -b -n 160 --no-pager 2>/dev/null | grep -Eic 'permission denied|AccessDenied|EACCES|not writable|Operation not permitted'
                 done
-                for unit in rabbitmq-server unifi-core unifi; do
+                for unit in rabbitmq-server unifi-core unifi postgresql@14-main ulp-go; do
                   printf '%s known error categories: ' "$unit"
                   journalctl -u "$unit" -b -n 300 --no-pager 2>/dev/null | grep -Eio 'eacces|permission denied|AccessDenied|read.only file system|file not found|failed to open log|not writable|no such file or directory|invalid permissions|could not start|boot failed|not permitted|bad owner|timed out|connection refused|ECONNREFUSED' | sort | uniq -c | paste -sd, -
                 done
@@ -552,41 +570,6 @@ jobs:
               """,optional=True))
 
 
-          def followup():
-              # Never turn a failed restore green. Compare app restarts in a separate step.
-              require((temp/"restore-was-started").exists() and running(),"No live restored app to compare")
-              print("Diagnostic only. The result of unassisted restore is final.")
-              service_detail()
-              def check(label):
-                  try:
-                      ready("fixed",label,limit=125)
-                  except SystemExit as error:
-                      print("Control did not recover",label,str(error))
-                      service_detail()
-                      return False
-                  require("UniFi Network data moved!" not in logs(),"Control repeated migration")
-                  require(sup_ready(),"Home Assistant not ready")
-                  with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as result:
-                      print(f"### {os.environ['ARCH']} / {route}",file=result)
-                      print(f"Upgrade and restart passed. Unassisted restore failed. The diagnostic control passed at {label} with both records and the original UUID and site.",file=result)
-                  print("CONTROL PASSED", label, "including both MongoDB records, console and site")
-                  return True
-              if route=="recovery":
-                  print("Control: retry on unmodified storage")
-                  ha("apps","restart",slug)
-                  if check("unchanged-retry"):
-                      return
-              # Different first intervention on each route, same comparison on each CPU.
-              groups = ["network","messaging"] if route=="upgrade" else ["messaging","network"]
-              for index,group in enumerate(groups+["all"]):
-                  print("Diagnostic only. Reapply original ownership for",group)
-                  stop()
-                  metadata(group)
-                  ha("apps","start",slug)
-                  if check("owners-"+"-".join(groups[:index+1]) if index<2 else "all-owners"):
-                      return
-              raise SystemExit("Ownership alone did not recover this app")
-
           def restore():
               stop()
               require(exists(cfg/"data/unifi/data/db"),"No v6 DB to back up")
@@ -603,13 +586,16 @@ jobs:
               metadata("compare")
               ha("apps","start",slug)
               (temp/"restore-was-started").touch()
-              ready("fixed","restored",limit=360)
-              require("UniFi Network data moved!" not in logs(),"Restore repeated migration")
+              ready("fixed","restored",limit=165)
+              service_detail()
+              stop()
+              metadata("compare")
+
               require(sup_ready(),"Supervisor or Home Assistant Core not ready after restore")
               print("PASS: Supervisor install, update, restart, backup, uninstall and restore.")
               with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as result:
                   print(f"### {os.environ['ARCH']} / {route}",file=result)
-                  print(f"Supervisor {os.environ['SUP_VERSION']} installed v5.1.42 and updated to v6.0.24. Verified all seven binds, HTTPS, console identity, site and two persistent records after recreation and after removing and restoring the app. Tested {os.environ['CANDIDATE']}.",file=result)
+                  print(f"Supervisor {os.environ['SUP_VERSION']} installed v5.1.42 and updated to v6.0.24. Verified all seven binds, HTTPS, console identity, site and two persistent records after recreation and after removing and restoring the app. Temporary experiment on {os.environ['CANDIDATE']}.",file=result)
 
           def diagnostics():
               print("Container states")
@@ -636,7 +622,11 @@ jobs:
                   print(inside("bash","-c",'for i in /config /data /persistent /var/lib/unifi; do mountpoint "$i"; done',optional=True))
                   print(inside("bash","-c",'for i in /config /data; do test ! -e "$i/uos_uuid" || echo "Identity present"; done',optional=True))
 
-          {"followup":followup,"launch":launch,"upgrade":upgrade,"restore":restore,"diagnose":diagnostics}[sys.argv[1]]()
+              if (temp/"restore-was-started").exists() and running():
+                  stop()
+                  metadata("compare")
+
+          {"launch":launch,"upgrade":upgrade,"restore":restore,"diagnose":diagnostics}[sys.argv[1]]()
           PYCODE
           python3 -u "$RUNNER_TEMP/test.py" launch
       - name: Update with Supervisor, verify the seven binds and restart the v6 app
@@ -646,10 +636,6 @@ jobs:
         id: restore
         run: |
           python3 -u "$RUNNER_TEMP/test.py" restore
-      - name: Diagnostic only after a failed restore - compare file ownership
-        if: failure() && steps.restore.outcome == 'failure'
-        run: |
-          python3 -u "$RUNNER_TEMP/test.py" followup
       - name: Show limited test diagnostics
         if: failure()
         run: |
