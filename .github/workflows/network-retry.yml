@@ -12,7 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-        scenario: [online, offline, interrupted, combined]
+        # The commit tag selects just the new scenario while the other four run separately.
+        scenario: ${{ fromJSON(contains(github.event.head_commit.message, '[postinst-only]') && '["postinst"]' || '["online","offline","interrupted","combined","postinst"]') }}
         include:
           - {arch: amd64, runner: ubuntu-24.04, cpu: x86_64}
           - {arch: arm64, runner: ubuntu-24.04-arm, cpu: aarch64}
@@ -405,6 +406,33 @@ jobs:
           source "$RUNNER_TEMP/lib.sh"
           if [[ "$SCENARIO" = online || "$SCENARIO" = combined ]]; then
             echo 'The next step will run the first boot without a fault.'
+            exit 0
+          fi
+          if [[ "$SCENARIO" = postinst ]]; then
+            # No shim or alternate installer. Stop this disposable controller as soon
+            # as dpkg reports the new package being configured, before the queue clears.
+            snapshot upgrade-var-lib-unifi before-guard db
+            start fixed
+            timeout 240 docker exec "$server" bash -ec '
+              for attempt in {1..1600}; do
+                state=$(dpkg-query -W -f "\${Status} \${Version}" unifi 2>/dev/null || true)
+                if [[ "$state" = "install ok half-configured $1" ]]; then
+                  test "$(cat /persistent/.migrated60-apps)" = "unifi=$1"
+                  test "$(systemctl show uos-reinstall-apps.service -p ActiveState --value)" = activating
+                  echo "Interrupting $state with the versioned queue still present"
+                  exit 0
+                fi
+                sleep 0.1
+              done
+              echo "Did not observe half-configured state"
+              exit 1
+            ' bash "$TARGET"
+            docker kill --signal KILL "$server" >/dev/null
+            test "$(docker inspect -f '{{.State.ExitCode}}' "$server")" = 137
+            docker rm -v "$server" >/dev/null
+            test "$(offline 'cat /persistent/.migrated60-apps')" = "unifi=$TARGET"
+            snapshot upgrade-data before-retry-postinst unifi/data/db
+            echo "Interrupted configuration of $TARGET on $ARCH. Retry and site data survived." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           # Hash the actual database files on the stopped v5 volume. Do not compare
