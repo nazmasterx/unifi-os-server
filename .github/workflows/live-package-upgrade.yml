@@ -1,4 +1,4 @@
-name: Check a real Network 10.6.111 upgrade from UniFi OS 5 to 6
+name: Time real Network recovery and compare a first-boot version guard
 on:
   push:
     branches: [ci/check-app-reinstall]
@@ -12,12 +12,12 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-        scenario: [main, maintainer, compatibility]
+        scenario: [maintainer, compatibility, guarded]
         include:
           - {arch: amd64, runner: ubuntu-24.04, cpu: x86_64}
           - {arch: arm64, runner: ubuntu-24.04-arm, cpu: aarch64}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       V5: cbbd1ccf0d5715afdeee5e619f748b5c82c6a952
       BASE: ab198547154ddb38377acc3c7762997b04f48db2
@@ -41,11 +41,9 @@ jobs:
           }
           fetch old lemker/unifi-os-server "$V5"
           case "$SCENARIO" in
-            main) fetch fixed lemker/unifi-os-server "$BASE"
-              blob=5f580225ef18558b828da881a1376cf70a380548 ;;
             maintainer) fetch fixed lemker/unifi-os-server 544b3af3482af8639ce48d0293787fdf5389a406
               blob=e8a6b553bcb14bace66c5d984af6920c2fabfe76 ;;
-            compatibility) fetch fixed "$GITHUB_REPOSITORY" "$CANDIDATE"
+            compatibility|guarded) fetch fixed "$GITHUB_REPOSITORY" "$CANDIDATE"
               blob=88ab685f2d403fec5cc9587b56e042d4de9a12b3 ;;
             *) exit 1 ;;
           esac
@@ -85,8 +83,38 @@ jobs:
             docker run --rm --network none "${mounts[@]}" --entrypoint /bin/bash upgrade:fixed -euc "$1"
           }
           inside() { docker exec "$server" "$@"; }
+          progress() {
+            inside dpkg-query -W -f 'unifi ${Status} ${Version}\n' unifi || true
+            inside systemctl show unifi -p SubState -p Result -p TimeoutStopUSec -p NRestarts 2>/dev/null || true
+            inside systemctl list-jobs --no-pager --no-legend | grep -E 'unifi[.]|unifi-|uos-|dpkg' | head -14 || true
+            inside ps -eo pid,ppid,stat,etimes,comm --no-headers | grep -Ei 'dpkg|java|mongo|systemctl|debconf|apt|unifi|package|uos|kill' | head -30 || true
+            inside journalctl -b -u unifi.service -u uos-reinstall-apps.service -u ubnt-dpkg-restore.service --no-pager 2>/dev/null |
+              grep -Eio 'start operation timed out|stop-sigterm timed out|timed out|failed with result|stopped unifi|stopping unifi|started unifi|CI skipped the old Network version|deadlock|[a-z.-]+: failed|permission denied|download failed|unsupported|not found|lock held' | sort | uniq -c || true
+          }
+          confirm_network() {
+            local data reported
+            for n in {1..60}; do
+              if inside systemctl is-active --quiet unifi &&
+                [[ "$(inside dpkg-query -W -f '${Status}' unifi)" = "install ok installed" ]] &&
+                [[ "$(package)" = "$TARGET" ]] &&
+                inside bash -ec 'ss -lnt | grep -q ":8080 "; ss -lnt | grep -q ":8443 "' &&
+                data=$(inside curl -kfsS --max-time 4 https://127.0.0.1:8443/status 2>/dev/null) &&
+                reported=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["meta"]["server_version"])' <<<"$data" 2>/dev/null) &&
+                [[ "$reported" = "${TARGET%%-*}" ]] &&
+                [[ "$(inside curl -fsS --max-time 4 -o /dev/null -w '%{http_code}' http://127.0.0.1/api/ping)" = 204 ]] &&
+                [[ "$(curl --noproxy '*' -fkSs --max-time 4 -o /dev/null -w '%{http_code}' https://192.0.2.10/ 2>/dev/null)" = 200 ]]; then
+                echo "Network /status confirmed $reported, both ports ready, package installed, ping 204, HTTPS 200"
+                return 0
+              fi
+              sleep 4
+            done
+            echo 'Network version or service unavailable'
+            inside curl -kfsS --max-time 4 https://127.0.0.1:8443/status 2>/dev/null | grep -Eo '"server_version" *: *"[0-9.]+"' || true
+            return 1
+          }
           diagnose() {
             trap - ERR
+            progress
             trace_version || true
             inside dpkg-query -W unifi || true
             echo "::error::Upgrade failed at line $1 in $SCENARIO on $ARCH"
@@ -313,51 +341,70 @@ jobs:
           test "$(package)" = "$TARGET"
           verify_cache bullseye
           test "$(identity)" = "$(cat "$RUNNER_TEMP/uuid")"
+          inside curl -kfsS --max-time 4 https://127.0.0.1:8443/status 2>/dev/null | grep -Eo '"server_version" *: *"[0-9.]+"' || true
           db recreate-updated-v5
           inside bash -ec 'grep -Eq "^[^.]+\.[^.]+\.v?5\." /persistent/.config/version; test ! -e /persistent/.migrated60'
           stop
-      - name: Verify the stock downgrade or automatic reinstall with no installer substitution
+      - name: Trace the reinstall worker, verify the running version and repeat offline
         run: |
           set -Eeuo pipefail
           source "$RUNNER_TEMP/lib.sh"
-          if [[ "$SCENARIO" = main ]]; then
-            start fixed
-            test "$(docker inspect -f '{{.State.Running}}' "$server")" = true
-            for attempt in {1..60}; do
-              if trace_version | grep -F 'We do not support upgrading from 10.6.111' >/dev/null; then break; fi
-              sleep 3
-            done
-            trace_version
-            trace_version | grep -F 'We do not support upgrading from 10.6.111'
-            trace_version | grep -F 'DB version (10.6.111) different from Runtime Version(10.6.109)'
-            test "$(package)" = 10.6.109-36013-1
-            inside test ! -e /persistent/.migrated60-apps
-            inside test -f /persistent/.migrated60
-            inside test ! -e /persistent/dpkg/bullseye
-            test "$(identity)" = "$(cat "$RUNNER_TEMP/uuid")"
-            echo "Reproduced the 10.6.111 to 10.6.109 mismatch on main. This is the expected negative control." | tee -a "$GITHUB_STEP_SUMMARY"
-            stop
-            exit 0
+          # Experimental guard exists only during this test's first v6 boot.
+          # Avoid running the known older Network instance while its replacement is queued.
+          cat > "$RUNNER_TEMP/guard.sh" <<'GUARD'
+          #!/bin/sh
+          if grep -qx unifi /persistent/.migrated60-apps 2>/dev/null &&
+             [ "$(dpkg-query -W -f '${Version}' unifi)" = 10.6.109-36013-1 ]; then
+            echo "CI skipped the old Network version"
+            exit 1
           fi
+          exit 0
+          GUARD
+          printf '%s\n' '[Service]' 'ExecCondition=/bin/sh /usr/local/bin/check-version-ci' > "$RUNNER_TEMP/guard.conf"
+          chmod 644 "$RUNNER_TEMP"/guard.{sh,conf}
           for phase in upgrade offline-recreate; do
             if [[ "$phase" = offline-recreate ]]; then
               docker network rm migration-test >/dev/null
               docker network create --internal --subnet 192.0.2.0/24 --gateway 192.0.2.1 migration-test >/dev/null
               test "$(docker network inspect -f '{{.Internal}}' migration-test)" = true
             fi
-            up fixed
+            opts=()
+            if [[ "$phase" = upgrade && "$SCENARIO" = guarded ]]; then
+              opts+=(-v "$RUNNER_TEMP/guard.conf:/etc/systemd/system/unifi.service.d/70-version-guard.conf:ro")
+              opts+=(-v "$RUNNER_TEMP/guard.sh:/usr/local/bin/check-version-ci:ro")
+            fi
             if [[ "$phase" = upgrade ]]; then
-              for attempt in {1..90}; do
-                if [[ "$(inside systemctl show uos-reinstall-apps.service -p Result --value)" = success ]] &&
-                  inside test ! -e /persistent/.migrated60-apps && [[ "$(package)" = "$TARGET" ]]; then break; fi
-                sleep 4
+              started=$SECONDS
+              start fixed "${opts[@]}"
+              for attempt in {1..150}; do
+                state=$(inside systemctl show uos-reinstall-apps.service -p ActiveState --value 2>/dev/null || true)
+                if [[ "$state" = failed ]]; then diagnose "$LINENO"; exit 1; fi
+                if [[ "$state" = inactive ]] && inside test -f /persistent/.migrated60 &&
+                    inside test ! -e /persistent/.migrated60-apps &&
+                    [[ "$(inside systemctl show uos-reinstall-apps.service -p ExecMainStatus --value)" = 0 ]]; then
+                  break
+                fi
+                if (( attempt % 6 == 2 )); then
+                  echo "After $((SECONDS-started))s reinstall worker is $state"
+                  progress
+                fi
+                sleep 5
               done
+              echo "Reinstall check at $((SECONDS-started))s"
+              progress
+              test "$state" = inactive
+              if [[ "$SCENARIO" = guarded ]]; then
+                inside journalctl -b -u unifi.service --no-pager | grep -F 'CI skipped the old Network version' || echo 'No early start observed in journal'
+              fi
               inside systemctl show uos-reinstall-apps.service -p Result -p ExecMainStatus -p ExecMainStartTimestampMonotonic
               test "$(inside systemctl show uos-reinstall-apps.service -p ExecMainStartTimestampMonotonic --value)" -gt 0
               test "$(inside systemctl show uos-reinstall-apps.service -p Result --value)" = success
             else
+              up fixed
               inside test ! -e /etc/systemd/system/uos-reinstall-apps.service
+              inside test ! -e /etc/systemd/system/unifi.service.d/70-version-guard.conf
             fi
+            confirm_network
             inside test ! -e /persistent/.migrated60-apps
             inside test -f /persistent/.migrated60
             inside test ! -e /persistent/dpkg/bullseye
