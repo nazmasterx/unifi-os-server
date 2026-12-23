@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 22
     env:
       BASE: ab198547154ddb38377acc3c7762997b04f48db2
-      PR: fbd7eecf847b48f027efddcf0c65f0f7927ab986
+      PR: b8719b642d1a0408b98672a93cf774cbda8b3e70
       ARCH: ${{ matrix.arch }}
       CPU: ${{ matrix.cpu }}
     steps:
@@ -180,6 +180,18 @@ jobs:
           docker image save lab/upstream:local lab/candidate:local | d image load
           server=unifi-os-server
           exec_lab() { d exec "$server" "$@"; }
+          check_config() {
+            d exec -i "$server" node24 - "$1" <<'JS'
+          const fs = require('node:fs');
+          const pid = require('node:child_process').execSync('systemctl show unifi-core -p MainPID --value').toString().trim();
+          const env = fs.readFileSync('/proc/'+pid+'/environ','utf8').split('\0');
+          const config = JSON.parse(env.find(x=>x.startsWith('NODE_CONFIG=')).slice(12));
+          const local = config.discovery.discoveryClientUrl === 'http://127.0.0.1:11012';
+          if (process.argv[2] === 'stock') {
+            if (local || config.ports?.https === 11443) process.exit(1);
+          } else if (!local || config.ports?.https !== Number(process.argv[2])) process.exit(1);
+          JS
+          }
           web() { client curl --noproxy '*' -kfSs --interface "$1" --max-time 4 -o /dev/null "https://192.0.2.1:$port/"; }
           # Diagnostic control only, on the private veth inside the isolated Docker
           # network namespace. Never install any rules on the runner's own network.
@@ -238,7 +250,9 @@ jobs:
               test "$(d inspect -f '{{.Config.Image}}' "$server")" = lab/candidate:local
               exec_lab test ! -e /run/uos-lan-report/pending
               exec_lab test ! -e /run/uos-lan-report/stock
-              exec_lab grep -Fq "ip:\"192.0.2.1\",mgmt_port:$port,ipAddrs:" /usr/share/unifi-core/app/uos-lan-report.generated.js
+              exec_lab test ! -e /usr/share/unifi-core/app/uos-lan-report.generated.js
+              exec_lab systemctl is-active --quiet uos-endpoint
+              check_config "$port"
               # Only vary the Core discovery host alias between gateway and upgrade.
               code=$(exec_lab curl -s -o /dev/null --noproxy '*' --max-time 3 -w '%{http_code}' http://host.docker.internal:11002/ || true)
               echo "Discovery client root HTTP status in $phase = $code"
@@ -296,8 +310,6 @@ jobs:
                 # Simulate an incomplete previous launch. No crash or bundle edit.
                 # Verify systemd actually starts a different process using the stock path.
                 previous=$(exec_lab systemctl show unifi-core -p MainPID --value)
-                generated=/usr/share/unifi-core/app/uos-lan-report.generated.js
-                inode=$(exec_lab stat -c %i "$generated")
                 exec_lab touch /run/uos-lan-report/pending
                 exec_lab systemctl restart unifi-core
                 active=$(exec_lab systemctl show unifi-core -p MainPID --value)
@@ -306,7 +318,7 @@ jobs:
                 exec_lab systemctl is-active --quiet unifi-core
                 exec_lab test -f /run/uos-lan-report/stock
                 exec_lab test ! -e /run/uos-lan-report/pending
-                test "$(exec_lab stat -c %i "$generated")" = "$inode"
+                check_config stock
                 test "$(exec_lab sha256sum /usr/share/unifi-core/app/service.js)" = "$bundle"
                 for attempt in {1..24}; do
                   if exec_lab curl -fsS --max-time 3 -o /dev/null http://127.0.0.1/api/ping 2>/dev/null && web 192.0.2.2 2>/dev/null; then break; fi
@@ -316,10 +328,10 @@ jobs:
                 web 192.0.2.2
                 test "$(exec_lab systemctl show unifi-core -p MainPID --value)" = "$active"
                 echo "Simulated pending marker, real Core restart, stock fallback, ping and published HTTPS passed"
-                echo '- With a simulated pending marker, a real systemd restart selected stock Core. The new PID stayed active, the original checksum and generated inode were unchanged, and ping and published HTTPS passed.' >> "$RUNNER_TEMP/observations"
+                echo '- With a simulated pending marker, a real systemd restart selected stock Core. The new PID stayed active, the original checksum was unchanged and the adapter settings were absent, and ping and published HTTPS passed.' >> "$RUNNER_TEMP/observations"
               else
                 echo "Report override active again after recreation on port $port"
-                echo '- Recreation at 10443 cleared the fallback marker and regenerated the report for that port.' >> "$RUNNER_TEMP/observations"
+                echo '- Recreation at 10443 cleared the fallback marker and applied the new port to the running Core configuration.' >> "$RUNNER_TEMP/observations"
               fi
             else
               test "$(d inspect -f '{{.Config.Image}}' "$server")" = lab/upstream:local
