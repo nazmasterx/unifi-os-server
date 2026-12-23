@@ -394,6 +394,65 @@ if [[ "$*" == *Status* ]]; then cat status; else cat version; fi
             self.assertNotEqual(self.invoke(code=GUARD).returncode, 0)
             self.assertFalse(self.dropin.exists())
 
+    def test_interrupted_cleanup_keeps_versioned_retry(self):
+        self.network()
+        hook = """
+rm() {
+    if [[ $1 == -rf && $2 == ./state/dpkg/bullseye ]]; then
+        command rm -f "$2/actions/unifi"
+        exit 88
+    fi
+    command rm "$@"
+}
+"""
+        self.assertEqual(self.invoke(hook=hook).returncode, 88)
+        self.assertTrue(self.actions.exists())
+        self.assertFalse((self.actions / "unifi").exists())
+        self.assertEqual(self.queue.read_text(), self.record)
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual(self.queue.read_text(), self.record)
+        self.assertEqual(self.start().returncode, 1)
+
+    def test_marker_failure_keeps_cache_and_retry(self):
+        self.network()
+        result = self.invoke(hook="touch() { return 1; }")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((self.actions / "unifi").exists())
+        self.assertEqual(self.queue.read_text(), self.record)
+        self.migrate()
+
+    def test_truncated_payload_cannot_complete_retry(self):
+        self.network()
+        self.migrate()
+        self.installed(self.target)
+        archive = self.archive(self.target, "trixie")
+        data = archive.read_bytes()
+        archive.write_bytes(data[:data.index(b"data.tar")])
+        metadata = subprocess.check_output(["dpkg-deb", "-f", str(archive), "Version"], text=True)
+        self.assertEqual(metadata.strip(), self.target)
+        self.assertEqual(self.invoke(worker=True).returncode, 1)
+        self.assertEqual(self.queue.read_text(), self.record)
+        archive.write_bytes(data)
+        self.assertEqual(self.invoke(worker=True).returncode, 0)
+        self.assertFalse(self.queue.exists())
+
+    def test_missing_image_package_still_queues_network(self):
+        self.network()
+        self.assertEqual(self.invoke(hook="dpkg-query() { return 1; }").returncode, 0)
+        self.assertEqual(self.queue.read_text(), self.record)
+
+    def test_unconfigured_same_version_still_queues_network(self):
+        self.network()
+        self.installed(self.target, "unpacked")
+        self.migrate()
+
+    def test_no_newline_does_not_lose_retry(self):
+        self.network()
+        self.queue.write_text(self.record.rstrip())
+        self.assertEqual(self.start().returncode, 1)
+        self.assertEqual(self.invoke(worker=True, FAIL="unifi").returncode, 1)
+        self.assertEqual(self.queue.read_text(), self.record)
+
     def test_plain_pending_queue_stays_compatible(self):
         self.network()
         self.queue.write_text("unifi\n")
