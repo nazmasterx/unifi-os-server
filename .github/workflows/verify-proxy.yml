@@ -1,0 +1,316 @@
+name: Single-container UDP proxy comparison
+on:
+  push:
+    branches: [ci/verify-bridge-248]
+    paths: [.github/workflows/verify-proxy.yml]
+
+permissions: {}
+jobs:
+  compose:
+    name: Proxy check on native ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04, cpu: x86_64 }
+          - { arch: arm64, runner: ubuntu-24.04-arm, cpu: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 22
+    env:
+      PR: f6e2bb1345c261ef7bf215921e621de86a884cb1
+      ARCH: ${{ matrix.arch }}
+      CPU: ${{ matrix.cpu }}
+    steps:
+      - name: Build pinned candidate and Moby 24.0.2 comparison fixture
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          fetch_build() {
+            local name=$1 repo=$2 revision=$3
+            git init -q "$name"
+            git -C "$name" fetch --quiet --no-tags --depth=1 "https://github.com/$repo.git" "$revision"
+            git -C "$name" checkout --quiet --detach FETCH_HEAD
+            test "$(git -C "$name" rev-parse HEAD)" = "$revision"
+            echo "$name at $revision on $CPU"
+            docker build --pull --network=none --platform "linux/$ARCH" -t "lab/$name:local" "$name"
+            test "$(docker image inspect "lab/$name:local" -f '{{.Architecture}}')" = "$ARCH"
+          }
+          fetch_build candidate "$GITHUB_REPOSITORY" "$PR"
+          docker compose -f candidate/docker-compose.yaml config --format json > template.json
+          curl --fail --silent --show-error --retry 3 --max-time 30 https://raw.githubusercontent.com/moby/moby/v24.0.2/cmd/docker-proxy/udp_proxy.go > udp_proxy.go
+          test "$(git hash-object udp_proxy.go)" = 66bacafa4febfa3b5974bcf6106ff7b15682fab0
+          cat > main.go <<'GO'
+          package main
+
+          import ("net"; "fmt"; "os")
+          const (ipv4=iota;ipv6)
+          func main(){
+            ip:=net.ParseIP(os.Args[1])
+            if ip==nil || !ip.IsPrivate(){panic("lab backend missing")}
+            p,err:=NewUDPProxy(&net.UDPAddr{IP:net.IPv4zero,Port:10021},&net.UDPAddr{IP:ip,Port:10012})
+            if err!=nil{panic(err)}
+            fmt.Println("Ready")
+            p.Run()
+          }
+          GO
+          CGO_ENABLED=0 GO111MODULE=off GOPROXY=off go build -o fixture24 main.go udp_proxy.go
+          docker version --format '{{.Server.Version}}'
+          cat > paired.py <<'PY'
+          # Both lab clients hold the same source port, send identical datagrams and
+          # reverse order on the second probe. Only their addresses distinguish them.
+          import socket, sys, select, time
+          host = '192.0.2.1'
+          mode,port=sys.argv[1],int(sys.argv[2])
+          target = '255.255.255.255' if mode=='broadcast' else host
+          clients=[]
+          for ip in ['192.0.2.2','192.0.2.3']:
+              s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+              s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+              s.bind((ip,41111 if mode=="directed" else 41112))
+              clients.append(s)
+          counts={c:0 for c in clients}
+          for query in ['01000000','02080000']:
+              data=bytes.fromhex(query)
+              for sock in clients:
+                  sock.sendto(data,(target,port))
+                  time.sleep(.05)
+              clients.reverse()
+              got=set()
+              deadline=time.monotonic()+.7
+              while (left:=deadline-time.monotonic())>0:
+                  for sock in select.select(clients,[],[],left)[0]:
+                      pkt,src=sock.recvfrom(4096)
+                      print("client", sock.getsockname()[0], "from", src, "bytes",len(pkt))
+                      assert src==(host,port) and pkt==data and sock not in got
+                      got.add(sock)
+                      counts[sock]+=1
+          print("Echo replies",mode,port,"A",counts[clients[0]],"B",counts[clients[1]])
+          if mode=='directed': assert all(n==2 for n in counts.values())
+          PY
+          cat > observe.py <<'PY'
+          # Test fixture in the container network namespace. Echo only the two
+          # synthetic 4-byte probes. Never send a console response or increase size.
+          from socket import socket, AF_INET, SOCK_DGRAM, IPPROTO_IP, inet_ntoa
+          from time import monotonic
+          server = socket(AF_INET, SOCK_DGRAM)
+          server.setsockopt(IPPROTO_IP, 8, 1)  # Linux IP_PKTINFO
+          server.setsockopt(IPPROTO_IP, 20, 1) # Linux IP_RECVORIGDSTADDR
+          server.bind(("0.0.0.0", 10012))
+          server.settimeout(1)
+          print("Ready",flush=True)
+          end = monotonic()+60
+          while monotonic()<end:
+              try:
+                  buf,attrs,_,peer=server.recvmsg(2048,1024)
+              except TimeoutError: continue
+              if buf not in (bytes.fromhex("01000000"),bytes.fromhex("02080000")): continue
+              info={key:val for level,key,val in attrs if level==IPPROTO_IP}
+              local=inet_ntoa(info[8][8:12])
+              original=inet_ntoa(info[20][4:8])
+              dport=int.from_bytes(info[20][2:4],"big")
+              print(f"peer {peer[0]}:{peer[1]} pktinfo {local} original-destination {original}:{dport} data {buf.hex()}",flush=True)
+              server.sendto(buf,peer)
+          PY
+          cat > client.py <<'PY'
+          import socket, struct, sys, time
+
+          mode, source, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          host = "192.0.2.1"
+          broadcast = mode == "broadcast"
+          target = "255.255.255.255" if broadcast else host
+          queries = (("01000000","0100"), ("02080000","0209"))
+
+          def probe(q, h):
+              with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                  s.bind((source, 0))
+                  s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                  s.settimeout(1.5)
+                  s.sendto(bytes.fromhex(q), (target,10001))
+                  try:
+                      p, peer = s.recvfrom(65535)
+                  except socket.timeout:
+                      return False
+              assert mode != "quiet", "Unexpected response to a closed or untrusted client"
+              assert peer == (host,10001), "Unexpected published source address or port"
+              assert p[:2] == bytes.fromhex(h) and int.from_bytes(p[2:4],"big")==len(p)-4
+              fields, pos = {}, 4
+              while pos < len(p):
+                  tag, size = struct.unpack_from("!BH",p,pos)
+                  pos += 3
+                  assert pos+size <= len(p)
+                  fields.setdefault(tag,[]).append(p[pos:pos+size])
+                  pos += size
+              assert b"UOSSERVER" in fields.get(12,[])+fields.get(21,[])
+              assert len(fields[1])==1 and len(fields[1][0])==6
+              for tag in (2,47):
+                  assert fields[tag]==[fields[1][0]+socket.inet_aton(host)]
+              assert fields[15]==[struct.pack("!HH",1,port)]
+              return True
+
+          results=[]
+          for query, header in queries:
+              for attempt in range(4 if mode=="allowed" else 1):
+                  ok=probe(query,header)
+                  if ok: break
+                  if mode=="allowed": time.sleep(1)
+              if mode=="allowed": assert ok, "No reply over the published UDP port"
+              results.append(ok)
+          if broadcast and source=="192.0.2.3":
+              assert not any(results), "Excluded broadcast sender received a reply"
+          print(f"{sum(results)}/2")
+          PY
+          cat > configure.py <<'PY'
+          import json, pathlib, sys
+
+          phase, data = sys.argv[1:]
+          new = phase in ("gateway", "upgrade", "remap")
+          port = 10443 if phase == "remap" else 11443
+          s = json.loads(pathlib.Path("template.json").read_text())["services"]["unifi-os-server"]
+          assert s["image"] == "ghcr.io/lemker/unifi-os-server:latest"
+          s["image"] = "lab/candidate:local" if new else "lab/upstream:local"
+          s["restart"] = "no"
+          s.pop("networks", None)
+          s["environment"]["UOS_SYSTEM_IP"] = "192.0.2.1"
+          assert s["container_name"] == "unifi-os-server"
+          for volume in s["volumes"]:
+              assert volume["type"] == "bind"
+              if volume["target"] == "/sys/fs/cgroup":
+                  assert volume["source"] == "/sys/fs/cgroup"
+                  continue
+              assert volume["source"].startswith("/path/to/unifi-os-server/")
+              volume["source"] = str(pathlib.Path(data) / pathlib.Path(volume["source"]).name)
+          ports = {(p["target"], p["protocol"]):int(p["published"]) for p in s["ports"]}
+          assert ports[443,"tcp"] == 11443 and ports[10002,"udp"] == 10001 and ports[8080,"tcp"] == 8080
+          # Retain the documented UDP mapping and bind HTTPS only to the private LAN.
+          s["ports"] = [f"192.0.2.1:{port}:443/tcp", "10001:10002/udp", "10011:10012/udp", "192.0.2.1:8080:8080/tcp"]
+          if new:
+              alias = "host-gateway" if phase == "gateway" else "127.0.0.1"
+              s["extra_hosts"] = {"host.docker.internal":alias,"host.containers.internal":"host-gateway"}
+              s["environment"].update(UOS_MANAGEMENT_IP="192.0.2.1", UOS_MANAGEMENT_PORT=str(port),
+                                      UOS_DISCOVERY_CIDRS="192.0.2.2/32", UOS_CLOUD_REPORT_OVERRIDE="true")
+          pathlib.Path("lab.json").write_text(json.dumps({"services":{"unifi-os-server":s}}))
+          PY
+      - name: Compare direct and limited broadcast with identical payloads and source ports
+        run: |
+          set -euo pipefail
+          trap 'echo "::error::Compose test stopped at line $LINENO"' ERR
+          lab="$RUNNER_TEMP/uos-engine"
+          data="$RUNNER_TEMP/compose-data"
+          mkdir -p "$lab" "$data"
+          sock="unix://$lab/docker.sock"
+          # This daemon and the simulated LAN client have only a veth link between
+          # them. Neither namespace has a default route or a physical uplink.
+          sudo ip netns add uos-server
+          sudo ip netns add uos-client
+          sudo ip link add lab-host netns uos-server type veth peer name lab-client netns uos-client
+          sudo ip -n uos-server addr add 192.0.2.1/24 dev lab-host
+          sudo ip -n uos-client addr add 192.0.2.2/24 dev lab-client
+          sudo ip -n uos-client addr add 192.0.2.3/24 dev lab-client
+          sudo ip -n uos-server link set lab-host up
+          sudo ip -n uos-client link set lab-client up
+          for ns in uos-server uos-client; do
+            sudo ip -n "$ns" link set lo up
+            test -z "$(sudo ip -n "$ns" route show default)"
+          done
+          printf '{}\n' > "$lab/daemon.json"
+          # Enter only the network namespace. ip netns exec remounts sysfs
+          # and hides the cgroup mount required by the Docker daemon.
+          sudo nsenter --net=/run/netns/uos-server -- test -e /sys/fs/cgroup/cgroup.controllers
+          sudo nsenter --net=/run/netns/uos-server -- dockerd --config-file "$lab/daemon.json" \
+            --host "$sock" --exec-root /run/uos-lab --data-root "$lab/data" \
+            --pidfile "$lab/docker.pid" --log-level warn > "$lab/daemon.log" 2>&1 &
+          engine=$!
+          d() { sudo env DOCKER_HOST="$sock" docker "$@"; }
+          client() { sudo ip netns exec uos-client "$@"; }
+          compose() { d compose -p bridge-test -f lab.json "$@"; }
+          for try in {1..45}; do
+            if d info >/dev/null 2>&1; then break; fi
+            if ! sudo kill -0 "$engine" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if ! d info >/dev/null 2>&1; then
+            tail -n 12 "$lab/daemon.log"
+            exit 1
+          fi
+          test "$(d info --format '{{.DockerRootDir}}')" = "$lab/data"
+          test -z "$(sudo ip -n uos-server route show default)"
+          docker image save lab/candidate:local | d image load
+          server=unifi-os-server
+          exec_lab() { d exec "$server" "$@"; }
+          port=11443
+          phase=gateway
+          web() { client curl --noproxy '*' -kfSs --interface "$1" --max-time 4 -o /dev/null "https://192.0.2.1:$port/"; }
+          udp() { client python3 client.py "$1" "$2" "$port"; }
+          python3 configure.py "$phase" "$data"
+          compose up -d --pull never --force-recreate
+          started=$SECONDS
+          until exec_lab sh -ec '
+            systemctl is-system-running --quiet
+            for service in unifi-core unifi uos-discovery-forwarder uos-discovery-client; do
+              systemctl is-active --quiet "$service"
+            done
+            curl -fsS --max-time 3 -o /dev/null http://127.0.0.1/api/ping
+          ' >/dev/null 2>&1 && web 192.0.2.2 2>/dev/null; do
+            if (( SECONDS-started > 210 )) || [[ "$(d inspect -f '{{.State.Running}}' "$server")" != true ]]; then
+              d inspect -f '{{.State.Status}} exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}' "$server"
+              exec_lab systemctl --failed --no-pager --no-legend | awk '{print $1,$2,$3,$4}' || true
+              web 192.0.2.2 || true
+              exit 1
+            fi
+            sleep 4
+          done
+          elapsed=$((SECONDS-started))
+          echo "Published HTTPS and service checks passed after ${elapsed}s"
+          test -z "$(sudo ip -n uos-server route show default)"
+          web 192.0.2.3
+          exec_lab test -s /data/uos_uuid
+          exec_lab grep -Fxq 'system_ip=192.0.2.1' /data/unifi/data/system.properties
+          exec_lab test ! -e /run/uos-discovery-window
+          test "$(d ps -q | wc -l)" -eq 1
+          # Exercise PR discovery under its normal client policy. Never allowlist the shared gateway.
+          exec_lab touch /run/uos-discovery-window
+          test "$(udp allowed 192.0.2.2)" = 2/2
+          test "$(udp quiet 192.0.2.3)" = 0/2
+          echo "PR directed allowed 2/2 and excluded 0/2"
+          result=$(udp broadcast 192.0.2.2)
+          test "$(udp broadcast 192.0.2.3)" = 0/2
+          echo "PR broadcast allowed $result and excluded 0/2"
+          exec_lab rm -f /run/uos-discovery-window
+          test "$(udp quiet 192.0.2.2)" = 0/2
+          # The next two programs are test instrumentation on separate ports.
+          # No proxy setting or production listener changes; only a four-byte echo.
+          netpid=$(d inspect -f '{{.State.Pid}}' "$server")
+          backend=$(d inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$server")
+          gateway=$(d inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' "$server")
+          echo "Adapter observation uses bridge gateway $gateway and backend $backend"
+          sudo nsenter --net="/proc/$netpid/ns/net" -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs timeout 60 python3 observe.py > observe.log &
+          sudo nsenter --net=/run/netns/uos-server -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs timeout 60 ./fixture24 "$backend" > old.log &
+          for i in {1..50}; do
+            if grep -q Ready old.log && grep -q Ready observe.log; then break; fi
+            sleep .1
+          done
+          grep -q Ready old.log && grep -q Ready observe.log || exit 1
+          for endpoint in 10011 10021; do
+            for method in directed broadcast; do
+              echo "Testing $method on $endpoint (10011 native Engine, 10021 pinned UDP proxy)"
+              before=$(wc -l < observe.log)
+              client python3 paired.py "$method" "$endpoint"
+              tail -n +$((before+1)) observe.log
+            done
+          done
+          test -z "$(sudo ip -n uos-server route show default)"
+          exec_lab systemctl is-system-running --quiet
+          echo "Finished isolated proxy test"
+      - name: Stop the isolated lab
+        if: always()
+        run: |
+          lab="$RUNNER_TEMP/uos-engine"
+          if [[ -S "$lab/docker.sock" ]]; then
+            sudo docker -H "unix://$lab/docker.sock" rm -f unifi-os-server >/dev/null 2>&1 || true
+          fi
+          if [[ -s "$lab/docker.pid" ]]; then
+            pid=$(sudo cat "$lab/docker.pid")
+            if sudo ip netns pids uos-server | grep -Fxq "$pid"; then sudo kill -TERM "$pid" || true; fi
+          fi
+          sudo ip netns del uos-client || true
+          sudo ip netns del uos-server || true
