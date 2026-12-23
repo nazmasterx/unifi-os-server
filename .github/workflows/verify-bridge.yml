@@ -17,7 +17,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     env:
-      SOURCE: fbd7eecf847b48f027efddcf0c65f0f7927ab986
+      SOURCE: b8719b642d1a0408b98672a93cf774cbda8b3e70
       ARCH: ${{ matrix.arch }}
       CPU: ${{ matrix.cpu }}
       PLATFORM: ${{ matrix.platform }}
@@ -50,7 +50,8 @@ jobs:
           set -euo pipefail
           node --version
           python3 test-management.py -v
-      - name: Exercise the real Core bundle, interrupted startup and invalid settings offline
+          node --test test-endpoint.cjs
+      - name: Verify original Core command, interrupted startup and invalid settings offline
         run: |
           set -euo pipefail
           docker run --rm --network none --entrypoint /bin/sh \
@@ -58,24 +59,25 @@ jobs:
               bash -n /root/uos-entrypoint.sh
               perl -c /usr/local/sbin/uos-discovery-forwarder
               sh -n /usr/local/sbin/uos-lan-report
+              node24 --check /usr/local/sbin/uos-endpoint.cjs
               sh /usr/local/sbin/uos-lan-report --configure
               dir=/usr/share/unifi-core/app
               original=$(sha256sum "$dir/service.js")
-              copy=$(sh /usr/local/sbin/uos-lan-report --launch /bin/echo)
-              test "$copy" = "$dir/uos-lan-report.generated.js"
-              grep -qF "ip:\"192.0.2.1\",mgmt_port:11443,ipAddrs:" "$copy"
+              grep -Fq "$dir/service.js" /run/systemd/system/unifi-core.service.d/99-uos-lan-report.conf
+              mkdir -p /run/uos-lan-report
+              touch /run/uos-lan-report/pending
+              export NODE_CONFIG=fixture
+              test "$(sh /usr/local/sbin/uos-lan-report --launch printenv NODE_CONFIG)" = fixture
+              test -f /run/uos-lan-report/stock
               test "$original" = "$(sha256sum "$dir/service.js")"
-              fallback=$(sh /usr/local/sbin/uos-lan-report --launch /bin/echo)
-              test "$fallback" = "$dir/service.js"
-              echo "Core report copy, preserved source and pending-start fallback passed"
+              echo "Preserved source and pending-start fallback passed"
           '
           for bad in UOS_MANAGEMENT_IP=127.0.0.1 UOS_MANAGEMENT_PORT=65536; do
             docker run --rm --network none --entrypoint /bin/sh \
               -e UOS_MANAGEMENT_IP=192.0.2.1 -e UOS_MANAGEMENT_PORT=11443 -e "$bad" "$IMAGE" -ec '
-                dir=/usr/share/unifi-core/app
-                test "$(sh /usr/local/sbin/uos-lan-report --launch /bin/echo)" = "$dir/service.js"
-                test ! -e "$dir/uos-lan-report.generated.js"
-                test -f /run/uos-lan-report/stock
+                if sh /usr/local/sbin/uos-lan-report --configure; then exit 1; fi
+                test ! -e /run/systemd/system/unifi-core.service.d/99-uos-lan-report.conf
+                test ! -e /run/systemd/system/uos-endpoint.service
               '
             echo "Stock fallback verified for $bad"
           done
@@ -175,7 +177,7 @@ jobs:
             mounts+=(-v "lab-${path//\//-}:/$path")
           done
           printf '### Native %s boot results\n\n' "$ARCH" >> "$GITHUB_STEP_SUMMARY"
-          echo '| Mode | Core report | Discovery replies | Ready |' >> "$GITHUB_STEP_SUMMARY"
+          echo '| Mode | Configured port | Discovery replies | Ready |' >> "$GITHUB_STEP_SUMMARY"
           echo '| --- | --- | --- | --- |' >> "$GITHUB_STEP_SUMMARY"
           for mode in default report discovery both recreated rollback; do
             report=stock
@@ -240,9 +242,10 @@ jobs:
               test "$(readlink -f /proc/$pid/exe)" = "$(readlink -f /usr/bin/node24)"
               start=$(systemctl show unifi-core -p ExecStart --value)
               dir=/usr/share/unifi-core/app
+              echo "$start" | grep -Fq "$dir/service.js"
+              test ! -e "$dir/uos-lan-report.generated.js"
               if [ "$1" = stock ]; then
-                echo "$start" | grep -Fq "$dir/service.js"
-                test ! -e "$dir/uos-lan-report.generated.js"
+                test ! -e /run/systemd/system/uos-endpoint.service
                 test ! -e /run/systemd/system/unifi-core.service.d/99-uos-lan-report.conf
                 echo "Stock launch verified"
               else
@@ -250,10 +253,31 @@ jobs:
                 test -d /run/uos-lan-report
                 test ! -e /run/uos-lan-report/pending
                 test ! -e /run/uos-lan-report/stock
-                grep -qF "ip:\"192.0.2.1\",mgmt_port:$1,ipAddrs:" "$dir/uos-lan-report.generated.js"
-                echo "Report override and readiness verified for $1"
+                systemctl is-active --quiet uos-endpoint
               fi
             ' sh "$report"
+            if [ "$report" != stock ]; then
+              docker exec -i "$server" node24 - "$report" <<'JS'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          const pid = require('node:child_process').execSync('systemctl show unifi-core -p MainPID --value').toString().trim();
+          const env = fs.readFileSync('/proc/'+pid+'/environ','utf8').split('\0');
+          const config = JSON.parse(env.find(x=>x.startsWith('NODE_CONFIG=')).slice(12));
+          assert.equal(config.ports.https, Number(process.argv[2]));
+          assert.equal(config.discovery.discoveryClientUrl,'http://127.0.0.1:11012');
+          async function address(port) {
+            const res = await fetch('http://127.0.0.1:'+port+'/interfaces',{signal:AbortSignal.timeout(3000)});
+            assert.equal(res.status,200);
+            const data = await res.json();
+            return (data.interfaces || data).eth0.find(x=>x.family==='IPv4'||x.family===4).address;
+          }
+          (async()=>{
+            assert.equal(await address(11002),'192.0.2.10');
+            assert.equal(await address(11012),'192.0.2.1');
+            console.log('Original discovery IP, adapted IP and active Core port verified.');
+          })().catch(()=>process.exit(1));
+          JS
+            fi
             if [[ "$mode" = default ]]; then
               docker exec "$server" test -s /data/uos_uuid
               uuid=$(docker exec "$server" sha256sum /data/uos_uuid)
