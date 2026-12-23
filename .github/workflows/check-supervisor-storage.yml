@@ -21,7 +21,7 @@ jobs:
     env:
       SUP_VERSION: '2026.12.4'
       BASE_V5: cbbd1ccf0d5715afdeee5e619f748b5c82c6a952
-      CANDIDATE: 4f336fca17bc99278b90e1fbb30d9e03ad454108
+      CANDIDATE: e50c8d69ef7ab3fef22af4c546fb2bd337c6d986
       BASE: ab198547154ddb38377acc3c7762997b04f48db2
       GUARD: 3eb819098d086bdd93a0a74f28966a6d27f05881
       ARCH: ${{ matrix.arch }}
@@ -56,7 +56,7 @@ jobs:
           check fixed/Dockerfile 2932b9cf87c6fd47778d00fd42fdfdc3328843d1
           check fixed/uos-discovery-forwarder.pl 5f356c0248e894fdf13b0f307ff4f537d6538920
           check fixed/uos-patch-ui.sh f4b79fed1d412186bbcc59fc34f7bc2dbaad3a44
-          check fixed/test-ha-restore.sh 773bc8dfd76c118a92576330ba23d02c33a5feca
+          check fixed/test-ha-restore.sh 87138ccc41b0523895c2c17a7343283a7127157b
           bash -n fixed/uos-entrypoint.sh
           bash -n fixed/test-ha-restore.sh
           if [[ $ROUTE == recovery ]]; then
