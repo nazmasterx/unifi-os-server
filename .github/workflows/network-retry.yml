@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 40
     env:
       V5: cbbd1ccf0d5715afdeee5e619f748b5c82c6a952
-      CANDIDATE: 06e45111ae8728d59270879221386f195f723c43
+      CANDIDATE: 18574b28f738a6db860e442820c5a6747d2fcb2a
       TARGET: 10.6.111-36015-1
       ARCH: ${{ matrix.arch }}
       CPU: ${{ matrix.cpu }}
@@ -41,7 +41,7 @@ jobs:
           }
           fetch old lemker/unifi-os-server "$V5"
           fetch fixed "$GITHUB_REPOSITORY" "$CANDIDATE"
-          blob=5ff3bdd6c69af2dd5384c43b60c62bb9feea1363
+          blob=011d5b1c4fce67ace3e08774940fe119888379a1
           test "$(git hash-object old/uos-entrypoint.sh)" = "e91ac8295c5e5fa5289a6a67eb766a8b9c34d67f"
           test "$(git hash-object fixed/uos-entrypoint.sh)" = "$blob"
           git -C fixed rev-parse HEAD
@@ -59,7 +59,7 @@ jobs:
             done
             git merge-file fixed/Dockerfile original/Dockerfile bridge/Dockerfile
             cp bridge/{uos-endpoint.cjs,uos-discovery-forwarder.pl,uos-lan-report.sh} fixed/
-            test "$(git hash-object fixed/uos-entrypoint.sh)" = b6a6621c95077d6f21f07d8ce6daecf7e38db919
+            test "$(git hash-object fixed/uos-entrypoint.sh)" = 432f06a39ac28b6653c28f8c165a442cdca40218
             test "$(git hash-object fixed/Dockerfile)" = b077f6f3e210b23fd26bd658460e01e104a0df0f
             (cd fixed && bash -n uos-entrypoint.sh && python3 test-network-migration.py &&
               python3 test-ha-storage.py && bash test-ha-restore.sh)
@@ -597,6 +597,13 @@ jobs:
               inside systemctl show uos-reinstall-apps.service -p Result -p ExecMainStatus -p ExecMainStartTimestampMonotonic
               test "$(inside systemctl show uos-reinstall-apps.service -p ExecMainStartTimestampMonotonic --value)" -gt 0
               test "$(inside systemctl show uos-reinstall-apps.service -p Result --value)" = success
+              inside systemctl show uos-reinstall-apps.service -p After --value | tr ' ' '\n' | grep -Fx ubnt-dpkg-restore.service
+              restored=$(inside systemctl show ubnt-dpkg-restore.service -p ExecMainExitTimestampMonotonic --value)
+              retry=$(inside systemctl show uos-reinstall-apps.service -p ExecMainStartTimestampMonotonic --value)
+              echo "Restore exit $restored, worker start $retry (monotonic microseconds)"
+              if [[ "$restored" =~ ^[1-9][0-9]*$ ]]; then
+                test "$retry" -ge "$restored"
+              fi
             else
               up fixed
               inside test ! -e /etc/systemd/system/uos-reinstall-apps.service
