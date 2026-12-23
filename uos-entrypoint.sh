@@ -149,9 +149,15 @@ if [ ! -f /persistent/.migrated60 ]; then
                     operation=$(cat "$action") || exit 1
                     [ "$operation" == "unpack" ] || continue
                     [[ "$app" =~ ^[a-z0-9][a-z0-9+.-]+$ ]] || exit 1
+                    # dpkg-query returns 1 for a missing package, 2 for fatal errors.
+                    status=$(dpkg-query -W -f '${Status}' -- "$app" 2>/dev/null) || [ "$?" -eq 1 ] || exit 1
                     # Publish Network's minimum version and its retry in one rename.
                     if [[ "$APP_MODEL" == UOSSERVER && "$app" == unifi ]]; then
                         minimum=$(bash /usr/local/sbin/uos-network-version previous) || exit 1
+                        if [ "$status" != "install ok installed" ]; then
+                            echo "unifi=$minimum" >> "$pending" || exit 1
+                            continue
+                        fi
                         shipped=$(dpkg-query -W -f '${Version}' unifi) || exit 1
                         dpkg --validate-version "$shipped" || exit 1
                         if dpkg --compare-versions "$shipped" lt "$minimum"; then
@@ -161,8 +167,6 @@ if [ ! -f /persistent/.migrated60 ]; then
                         fi
                         continue
                     fi
-                    # dpkg-query returns 1 for a missing package, 2 for fatal errors.
-                    status=$(dpkg-query -W -f '${Status}' -- "$app" 2>/dev/null) || [ "$?" -eq 1 ] || exit 1
                     if [ "$status" != "install ok installed" ]; then
                         echo "$app" >> "$pending" || exit 1
                         continue
@@ -200,18 +204,18 @@ if [ ! -f /persistent/.migrated60 ]; then
                 exit 1
             }
         fi
-
-        # Remove Debian 11 package cache
-        rm -rf /persistent/dpkg/bullseye
-
-        if [ "$migration_ok" -eq 1 ]; then
-            echo "Migrated to Debian 13!"
-        fi
     fi
 
-    # Only mark done when every step succeeded, so a partial migration is retried on next boot.
+    # Make the queue durable before marking the migration complete. Otherwise
+    # a restart during cleanup can rebuild it from a half-deleted action list.
     if [ "$migration_ok" -eq 1 ]; then
-        touch /persistent/.migrated60
+        if [ -n "$major" ] && [ "$major" -lt 6 ]; then
+            sync -f /persistent && touch /persistent/.migrated60 && sync -f /persistent || exit 1
+            rm -rf /persistent/dpkg/bullseye
+            echo "Migrated to Debian 13!"
+        else
+            touch /persistent/.migrated60 || exit 1
+        fi
     fi
 fi
 
@@ -258,7 +262,7 @@ Type=oneshot
 TimeoutStartSec=30min
 ExecStart=/bin/bash -ec 'queue=/persistent/.migrated60-apps; \
     rm -f "$$queue.failed"; \
-    while read -r app; do \
+    while IFS= read -r app || [[ -n "$$app" ]]; do \
         if [[ "$$app" == unifi=* ]]; then \
             check=(bash /usr/local/sbin/uos-network-version ready "$${app#unifi=}"); \
             "$${check[@]}" || { uos runnable install unifi </dev/null && "$${check[@]}"; } || echo "$$app" >> "$$queue.failed"; \
