@@ -1,0 +1,194 @@
+name: Network package persistence after v6 recreation
+on:
+  push:
+    branches: [ci/check-app-reinstall]
+    paths: [.github/workflows/check-app-recreate.yml]
+permissions: {}
+jobs:
+  recreate:
+    name: ${{ matrix.arch }} / ${{ matrix.source }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        source: [main, fix-app-reinstall-version]
+        include:
+          - {arch: amd64, runner: ubuntu-24.04, cpu: x86_64}
+          - {arch: arm64, runner: ubuntu-24.04-arm, cpu: aarch64}
+          - {source: main, commit: ab198547154ddb38377acc3c7762997b04f48db2, entry: 5f580225ef18558b828da881a1376cf70a380548}
+          - {source: fix-app-reinstall-version, commit: 544b3af3482af8639ce48d0293787fdf5389a406, entry: e8a6b553bcb14bace66c5d984af6920c2fabfe76}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      REVISION: ${{ matrix.commit }}
+      ENTRY: ${{ matrix.entry }}
+      ARCH: ${{ matrix.arch }}
+      CPU: ${{ matrix.cpu }}
+      TARGET: 11.1.61-38169-1
+      SERVER: v6-persistence-check
+      NET: v6-bridge
+    steps:
+      - name: Build the pinned v6 upstream checkout on native Linux
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          echo "Testing $REVISION on $ARCH"
+          docker version --format '{{.Server.Version}}'
+          git init -q source
+          git -C source fetch -q --depth=1 --no-tags https://github.com/lemker/unifi-os-server.git "$REVISION"
+          git -C source checkout -q --detach FETCH_HEAD
+          test "$(git -C source rev-parse HEAD)" = "$REVISION"
+          test "$(git hash-object source/uos-entrypoint.sh)" = "$ENTRY"
+          docker build --network none --platform "linux/$ARCH" --pull -q -t lab:v6 source
+          test "$(docker image inspect -f '{{.Architecture}}' lab:v6)" = "$ARCH"
+          docker run --rm --network none --entrypoint bash lab:v6 -ec '
+            test "$APP_VERSION" = 6.0.24
+            test "$(dpkg --print-architecture)" = "$1"
+            dpkg-query -W unifi
+          ' bash "$ARCH"
+      - name: Install Network once, then recreate online and offline with identical data
+        run: |
+          set -Eeuo pipefail
+          step=initialise
+          inside() { docker exec "$SERVER" "$@"; }
+          package() { inside dpkg-query -W -f '${Version}' unifi; }
+          identity() { inside sha256sum /data/uos_uuid; }
+          report() {
+            echo "Stage $step (package status and persistent cache)"
+            inside dpkg-query -W -f 'unifi ${Status} ${Version}\n' unifi || true
+            inside bash -c '
+              shopt -s nullglob
+              for cache in /persistent/dpkg/{bullseye,trixie}; do
+                if [[ ! -d "$cache" ]]; then echo "$cache absent"; continue; fi
+                action=absent
+                if [[ -f "$cache/actions/unifi" ]]; then
+                  case "$(cat "$cache/actions/unifi")" in
+                    unpack) action=unpack ;;
+                    remove) action=remove ;;
+                    *) action=other ;;
+                  esac
+                fi
+                files=("$cache"/packages/unifi_*.deb)
+                echo "$cache unifi action=$action archive count=${#files[@]}"
+                for file in "${files[@]}"; do
+                  dpkg-deb -f "$file" Version 2>/dev/null || echo "archive metadata unreadable"
+                done
+              done
+              for unit in ubnt-dpkg-restore ubnt-dpkg-daemon unifi unifi-core rabbitmq-server; do
+                echo "$unit"
+                systemctl show "$unit" -p LoadState -p ActiveState -p Result -p ExecMainStatus -p NRestarts
+              done
+              for f in /usr/lib/unifi/logs/server.log /var/log/unifi/server.log /data/unifi/logs/server.log; do
+                if [[ -r "$f" ]]; then
+                  grep -Eio "We do not support upgrading from [0-9.]+|DB version [(0-9.)]+ different from Runtime Version[(0-9.) ]+|Version [0-9.]+ has changed to [0-9.]+" "$f" | sort -u | tail -6
+                  break
+                fi
+              done
+            ' || true
+          }
+          failed() {
+            trap - ERR
+            echo "::error::Failed during $step on $ARCH, line $1"
+            docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}' "$SERVER" || true
+            report
+            exit 1
+          }
+          trap 'failed $LINENO' ERR
+          bridge() {
+            docker network create "$@" --subnet 192.0.2.0/24 --gateway 192.0.2.1 "$NET" >/dev/null
+          }
+          paths=(persistent data var/log srv var/lib/unifi var/lib/mongodb etc/rabbitmq/ssl)
+          mounts=()
+          for path in "${paths[@]}"; do
+            name="v6-check-${path//\//-}"
+            docker volume create --label purpose=v6-check "$name" >/dev/null
+            mounts+=(-v "$name:/$path")
+          done
+          start() {
+            docker run -d --name "$SERVER" --hostname lab-v6 --network "$NET" --ip 192.0.2.10 \
+              --cgroupns host --cap-add NET_ADMIN --cap-add NET_RAW --pids-limit 65536 \
+              --add-host host.docker.internal:host-gateway --add-host host.containers.internal:host-gateway \
+              -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run:exec --tmpfs /run/lock \
+              --tmpfs /tmp:exec --tmpfs /var/lib/journal --tmpfs /var/opt/unifi/tmp:size=64m \
+              -e UOS_SYSTEM_IP=192.0.2.1 "${mounts[@]}" lab:v6 >/dev/null
+            inside sh -ec 'if ! ip -4 route show default | grep -q .; then ip route add default via 192.0.2.254 dev eth0; fi'
+            test "$(docker inspect -f '{{.Image}}' "$SERVER")" = "$(docker image inspect -f '{{.Id}}' lab:v6)"
+            published=$(docker port "$SERVER")
+            test -z "$published"
+            for path in "${paths[@]}"; do
+              docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name .Destination}}{{end}}{{end}}' "$SERVER" | grep -Fx "v6-check-${path//\//-} /$path" >/dev/null
+            done
+          }
+          ready() {
+            local start=$SECONDS version=$1
+            until inside bash -ec '
+              for unit in unifi-core unifi nginx; do systemctl is-active --quiet "$unit"; done
+              test "$(curl -fsS --max-time 4 -o /dev/null -w "%{http_code}" http://127.0.0.1/api/ping)" = 204
+              ss -lnt | grep -q ":8080 "
+              ss -lnt | grep -q ":8443 "
+              test -s /data/uos_uuid
+              test -f /persistent/.migrated60
+              test ! -e /persistent/.migrated60-apps
+            ' >/dev/null 2>&1 && [[ "$(package 2>/dev/null)" = "$version" ]] &&
+              [[ "$(inside dpkg-query -W -f '${Status}' unifi 2>/dev/null)" = 'install ok installed' ]] &&
+              [[ "$(curl --noproxy '*' -fkSs --max-time 4 -o /dev/null -w '%{http_code}' https://192.0.2.10/ 2>/dev/null)" = 200 ]]; do
+              if (( SECONDS - start > 300 )) || [[ "$(docker inspect -f '{{.State.Running}}' "$SERVER")" != true ]]; then return 1; fi
+              sleep 5
+            done
+            echo "$step ready after $((SECONDS-start))s. Network $version, Core, listeners, ping and HTTPS verified."
+          }
+          remove_server() {
+            docker stop --time 110 "$SERVER" >/dev/null
+            test "$(docker inspect -f '{{.State.ExitCode}}' "$SERVER")" != 137
+            docker rm -v "$SERVER" >/dev/null
+          }
+          step=stock-boot
+          bridge
+          bundled=$(docker run --rm --network none --entrypoint dpkg-query lab:v6 -W -f '${Version}' unifi)
+          [[ "$bundled" = 10.6.109* ]]
+          start
+          ready "$bundled"
+          original=$(identity)
+          test -n "$original"
+          report
+          step=install
+          # Use the real package manager, no account, no host ports, no package fixtures.
+          if ! timeout 600 docker exec "$SERVER" uos runnable install unifi --version "$TARGET" > "$RUNNER_TEMP/install.log" 2>&1; then
+            grep -Eio 'not found|timed out|error [0-9]+|unsupported|refused|failed|unavailable|forbidden|not authorized|not permitted|could not resolve|temporary failure|certificate|no space left|bad file descriptor|[45][0-9][0-9] [a-zA-Z ]{1,28}' "$RUNNER_TEMP/install.log" | sort -u | head -20 || true
+            echo 'Installation failed. No recreation conclusion is possible.'
+            failed "$LINENO"
+          fi
+          ready "$TARGET"
+          test "$(identity)" = "$original"
+          report
+          for mode in online offline; do
+            step=stop-before-$mode
+            previous=$(docker inspect -f '{{.Id}}' "$SERVER")
+            remove_server
+            if [[ "$mode" = offline ]]; then
+              docker network rm "$NET" >/dev/null
+              bridge --internal
+              test "$(docker network inspect -f '{{.Internal}}' "$NET")" = true
+            fi
+            step=recreate-$mode
+            start
+            test "$(docker inspect -f '{{.Id}}' "$SERVER")" != "$previous"
+            ready "$TARGET"
+            test "$(identity)" = "$original"
+            report
+            echo "Passed $mode recreation on $ARCH. Same console identity and seven volumes, no reinstall command." >> "$GITHUB_STEP_SUMMARY"
+          done
+          step=final-stop
+          remove_server
+      - name: Remove this job's disposable resources
+        if: always()
+        run: |
+          set -eu
+          docker rm -fv "$SERVER" >/dev/null 2>&1 || true
+          docker network rm "$NET" >/dev/null 2>&1 || true
+          for path in persistent data var-log srv var-lib-unifi var-lib-mongodb etc-rabbitmq-ssl; do
+            if docker volume inspect "v6-check-$path" >/dev/null 2>&1; then
+              docker volume rm "v6-check-$path" >/dev/null
+            fi
+          done
+          rm -f "$RUNNER_TEMP/install.log"
