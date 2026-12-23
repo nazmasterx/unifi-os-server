@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-        scenario: [online, offline, interrupted]
+        scenario: [online, offline, interrupted, combined]
         include:
           - {arch: amd64, runner: ubuntu-24.04, cpu: x86_64}
           - {arch: arm64, runner: ubuntu-24.04-arm, cpu: aarch64}
@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 40
     env:
       V5: cbbd1ccf0d5715afdeee5e619f748b5c82c6a952
-      CANDIDATE: eadb981ababc6606d6b5d4cfc399abba9cd84c8d
+      CANDIDATE: 06e45111ae8728d59270879221386f195f723c43
       TARGET: 10.6.111-36015-1
       ARCH: ${{ matrix.arch }}
       CPU: ${{ matrix.cpu }}
@@ -40,15 +40,44 @@ jobs:
           }
           fetch old lemker/unifi-os-server "$V5"
           fetch fixed "$GITHUB_REPOSITORY" "$CANDIDATE"
-          blob=60d3726a4a68a56c7c4692c7e2d2819409ce0eb0
+          blob=5ff3bdd6c69af2dd5384c43b60c62bb9feea1363
           test "$(git hash-object old/uos-entrypoint.sh)" = "e91ac8295c5e5fa5289a6a67eb766a8b9c34d67f"
           test "$(git hash-object fixed/uos-entrypoint.sh)" = "$blob"
           git -C fixed rev-parse HEAD
           bash -n fixed/uos-entrypoint.sh
           bash -n fixed/uos-network-version.sh
+          if [[ "$SCENARIO" = combined ]]; then
+            fetch original lemker/unifi-os-server ab198547154ddb38377acc3c7762997b04f48db2
+            fetch bridge "$GITHUB_REPOSITORY" f6e2bb1345c261ef7bf215921e621de86a884cb1
+            fetch database "$GITHUB_REPOSITORY" f73417d08684248ed588e134e7ea3a2b454f429a
+            fetch mounts "$GITHUB_REPOSITORY" 3eb819098d086bdd93a0a74f28966a6d27f05881
+            fetch recovery "$GITHUB_REPOSITORY" e50c8d69ef7ab3fef22af4c546fb2bd337c6d986
+            for src in bridge database mounts recovery; do
+              git merge-file fixed/uos-entrypoint.sh original/uos-entrypoint.sh "$src/uos-entrypoint.sh"
+              cp "$src"/test-* fixed/
+            done
+            git merge-file fixed/Dockerfile original/Dockerfile bridge/Dockerfile
+            cp bridge/{uos-endpoint.cjs,uos-discovery-forwarder.pl,uos-lan-report.sh} fixed/
+            test "$(git hash-object fixed/uos-entrypoint.sh)" = b6a6621c95077d6f21f07d8ce6daecf7e38db919
+            test "$(git hash-object fixed/Dockerfile)" = b077f6f3e210b23fd26bd658460e01e104a0df0f
+            (cd fixed && bash -n uos-entrypoint.sh && python3 test-network-migration.py &&
+              python3 test-ha-storage.py && bash test-ha-restore.sh)
+          fi
           (cd fixed && python3 test-app-reinstall.py)
           python3 -m venv "$RUNNER_TEMP/check"
           "$RUNNER_TEMP/check/bin/pip" install --disable-pip-version-check --only-binary=:all: -q pymongo==4.10.1 dnspython==2.7.0
+      - name: Select Node for management tests
+        if: matrix.scenario == 'combined'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check management and discovery
+        if: matrix.scenario == 'combined'
+        run: |
+          cd fixed
+          python3 test-management.py
+          node --test test-endpoint.cjs
       - name: Build both Dockerfiles and verify image architectures
         run: |
           set -euo pipefail
@@ -256,6 +285,25 @@ jobs:
                               continue
                           print(phase, 'Network storage', dbpath, 'MongoDB', client.server_info()['version'],
                                 'engine', client.admin.command('serverStatus')['storageEngine']['name'], flush=True)
+                          if phase == "before-guard" or phase.startswith("before-retry-"):
+                              import hashlib, json
+                              from bson import BSON
+                              def fingerprint(collection):
+                                  result = hashlib.sha256()
+                                  for document in collection.find().sort('_id', 1):
+                                      result.update(BSON.encode(document))
+                                  return result.hexdigest()
+                              collections = {name: fingerprint(client.ace[name]) for name in client.ace.list_collection_names()
+                                             if not name.startswith('system.')}
+                              assert 'site' in collections and 'migration_ci_probe' in collections
+                              index = Path(__file__).with_name("collection-check")
+                              if phase == "before-guard":
+                                  index.write_text(json.dumps(collections))
+                              else:
+                                  original = json.loads(index.read_text())
+                                  print('Network collections compared',len(collections),'all match',collections == original)
+                                  if collections != original:
+                                      raise SystemExit("Network collection data changed during deferred startup")
                           data = client.ace.get_collection('migration_ci_probe')
                           control = client.migration_control.records
                           if phase == 'seed':
@@ -355,7 +403,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           source "$RUNNER_TEMP/lib.sh"
-          if [[ "$SCENARIO" = online ]]; then
+          if [[ "$SCENARIO" = online || "$SCENARIO" = combined ]]; then
             echo 'The next step will run the first boot without a fault.'
             exit 0
           fi
@@ -370,6 +418,23 @@ jobs:
             test -s "$RUNNER_TEMP/$3"
           }
           hash_db upgrade-var-lib-unifi db original-db
+          # Hash the migrated bytes immediately before systemd can start MongoDB.
+          audit="$RUNNER_TEMP/audit.sh"
+          cat > "$audit" <<'AUDIT'
+          (
+            set -eo pipefail
+            cd /data/unifi/data/db
+            find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+          ) > /run/db-before-init || exit 90
+          AUDIT
+          test "$(grep -cx 'exec /sbin/init' fixed/uos-entrypoint.sh)" = 1
+          test "$(tail -1 fixed/uos-entrypoint.sh)" = 'exec /sbin/init'
+          head -n -1 fixed/uos-entrypoint.sh > "$RUNNER_TEMP/audited"
+          cat "$audit" >> "$RUNNER_TEMP/audited"
+          tail -1 fixed/uos-entrypoint.sh >> "$RUNNER_TEMP/audited"
+          chmod 755 "$RUNNER_TEMP/audited"
+          bash -n "$RUNNER_TEMP/audited"
+          snapshot upgrade-var-lib-unifi before-guard db
           worker=uos-reinstall-apps.service
           guard=/run/systemd/system/unifi.service.d/70-uos-migration.conf
           queue=/persistent/.migrated60-apps
@@ -390,7 +455,7 @@ jobs:
             *) exit 1 ;;
           esac
           chmod 644 "$fault"
-          start fixed -v "$fault:/etc/systemd/system/$worker.d/90-ci-fault.conf:ro"
+          start fixed -v "$RUNNER_TEMP/audited:/root/uos-entrypoint.sh:ro" -v "$fault:/etc/systemd/system/$worker.d/90-ci-fault.conf:ro"
           if [[ "$SCENARIO" = offline ]]; then
             # A default route lets the test service discover its LAN interface.
             # The --internal bridge still has no external route.
@@ -423,6 +488,11 @@ jobs:
           inside test -s "$guard"
           inside systemctl show unifi -p DropInPaths --value | grep -F -- "$guard"
           test "$(inside cat "$queue")" = "unifi=$TARGET"
+          inside cat /run/db-before-init > "$RUNNER_TEMP/before-init"
+          cmp "$RUNNER_TEMP/original-db" "$RUNNER_TEMP/before-init"
+          echo "All $(wc -l < "$RUNNER_TEMP/original-db") database files identical before systemd startup"
+          inside systemctl list-units --type=service --all --no-legend | awk '/mongo/ {print $1,$2,$3,$4}'
+          inside ps -C mongod -o comm=,etimes= || true
           # Explicitly request a start too, since the automatic attempt may have
           # completed before journald was available. Both must leave the DB untouched.
           inside systemctl start unifi.service || true
@@ -447,9 +517,20 @@ jobs:
           fi
           test "$(offline 'cat /persistent/.migrated60-apps')" = "unifi=$TARGET"
           hash_db upgrade-data unifi/data/db migrated-db
-          cmp "$RUNNER_TEMP/original-db" "$RUNNER_TEMP/migrated-db"
-          echo "$SCENARIO on $ARCH preserved the versioned retry and $(wc -l < "$RUNNER_TEMP/migrated-db") database files byte for byte. Network was skipped." | tee -a "$GITHUB_STEP_SUMMARY"
+          # MongoDB has its own service and can write storage files even with the Network JVM off.
+          # Report the physical changes. Check the entire Network database on stopped copies.
+          python3 - "$RUNNER_TEMP/original-db" "$RUNNER_TEMP/migrated-db" <<'FILES'
+          import sys
+          def manifest(path):
+              with open(path) as f:
+                  return {name.strip(): digest for digest, name in (line.split(maxsplit=1) for line in f)}
+          a,b = map(manifest, sys.argv[1:])
+          changed = [f for f in a.keys() | b.keys() if a.get(f) != b.get(f)]
+          print("After boot, changed database files", len(changed), "of", len(a))
+          print("Changed storage files", sorted(f for f in changed if f.startswith(('./WiredTiger', './mongod.lock')))[:10])
+          FILES
           snapshot upgrade-data "before-retry-$SCENARIO" unifi/data/db
+          echo "$SCENARIO on $ARCH preserved the versioned retry, pre-init files and Network collections. Network was skipped." | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Verify the real install, then recreate offline from the Trixie cache
         run: |
           set -Eeuo pipefail
