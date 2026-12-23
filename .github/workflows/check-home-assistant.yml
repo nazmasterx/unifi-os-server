@@ -100,7 +100,7 @@ jobs:
           set -Eeuo pipefail
           server=migration-check
           paths=(persistent var/log data srv var/lib/unifi var/lib/mongodb etc/rabbitmq/ssl)
-          vols=(-v upgrade-config:/config -v upgrade-private:/data)
+          vols=(--mount type=volume,src=upgrade-config,dst=/config,volume-nocopy --mount type=volume,src=upgrade-private,dst=/data,volume-nocopy)
           mounts=("--cap-add=SYS_ADMIN" "--security-opt=apparmor=unconfined")
           offline() {
             docker run --rm --network none "${vols[@]}" --entrypoint /bin/bash upgrade:fixed -euc "$1"
@@ -109,8 +109,9 @@ jobs:
           diagnose() {
             echo "::error::Upgrade failed at line $1 in $SCENARIO on $ARCH"
             docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}' "$server" 2>/dev/null || true
-            docker logs "$server" 2>&1 | grep -E '^(Home Assistant|Failed to mount|mount:|Migrat|Moving UniFi|UniFi Network data|Setting APP_VERSION|Setting FIRMWARE_PLATFORM|Fixture fault)' | tail -15 || true
+            docker logs "$server" 2>&1 | grep -Ei '^(Failed to (allocate|create|mount|start)|Home Assistant|Failed to mount|mount:|Migrat|Moving UniFi|UniFi Network data|Setting APP_VERSION|Setting FIRMWARE_PLATFORM|Fixture fault)' | tail -15 || true
             inside systemctl --failed --no-pager --no-legend 2>/dev/null | awk '{print $1,$2,$3,$4}' || true
+            inside systemctl show unifi -p Result -p ActiveState -p SubState -p ExecMainStatus 2>/dev/null || true
             inside systemctl is-active unifi-core unifi nginx postgresql rabbitmq-server 2>/dev/null || true
             inside bash -c '
               for d in /var/lib/unifi/db /data/unifi/data/db /persistent/.config/version /persistent/.migrated60; do
@@ -248,7 +249,14 @@ jobs:
           CONTENT
           source "$RUNNER_TEMP/lib.sh"
           docker network create --internal --subnet 192.0.2.0/24 --gateway 192.0.2.1 migration-test >/dev/null
-          offline 'printf "%s\n" "{\"UOS_SYSTEM_IP\":\"192.0.2.1\"}" > /data/options.json; jq -e .UOS_SYSTEM_IP /data/options.json >/dev/null; mkdir -p /config/persistent/.config'
+          # Supervisor supplies an options folder, with no image files in it.
+          # Compare Docker's automatic volume population with this fixture.
+          docker run --rm --network none -v upgrade-prefill:/data --entrypoint bash upgrade:original -ec '
+            for d in /data/unifi /data/unifi/data /data/uos_uuid; do
+              if test -e "$d"; then echo "Docker populated $d in a fresh named volume"; fi
+            done
+          '
+          offline 'test -z "$(ls -A /data)"; printf "%s\n" "{\"UOS_SYSTEM_IP\":\"192.0.2.1\"}" > /data/options.json; jq -e .UOS_SYSTEM_IP /data/options.json >/dev/null; mkdir -p /config/persistent/.config'
           up old
           inside bash -ec 'readlink -f /usr/lib/unifi/data/db; test /usr/lib/unifi/data/db -ef /var/lib/unifi/db'
           inside test -d /var/lib/unifi/db
@@ -308,12 +316,14 @@ jobs:
           # Demonstrate the original move with separate, disposable storage. Run the
           # unmodified entrypoint prefix through the move and stop before Trixie setup.
           docker run --rm --network none "${mounts[@]}" "${inject[@]}" \
-            -e FAIL_BIND=/data -e MODE=reject -v upgrade-proof:/config -v upgrade-scratch:/data \
-            --entrypoint /bin/bash upgrade:original -euc '
+            -e FAIL_BIND=/data -e MODE=reject --mount type=volume,src=upgrade-proof,dst=/config,volume-nocopy --mount type=volume,src=upgrade-scratch,dst=/data,volume-nocopy \
+            --entrypoint /bin/bash upgrade:original -euxc '
+              test -z "$(ls -A /data)"
               mkdir -p /config/var/lib/unifi/db
               echo proof > /config/var/lib/unifi/db/record
               echo "{}" > /data/options.json
               sed "/^# Migration to Trixie/,\$d" /root/uos-entrypoint.sh | bash > /run/baseline.log 2>&1
+              grep -E "^(Home Assistant|Moving UniFi|mount:|Setting APP_MODEL|Fixture fault)" /run/baseline.log || true
               grep -Fx "Fixture fault /data reject" /run/baseline.log
               grep -Fx "UniFi Network data moved!" /run/baseline.log
               test ! -e /config/var/lib/unifi/db/record
@@ -324,7 +334,7 @@ jobs:
               echo "Reproduced on main. The record moved to private storage and the correct bind then hid it."
             '
           digest() {
-            offline 'set -eo pipefail
+            offline 'set -exo pipefail
               cd /config
               test -s data/uos_uuid
               test -d var/lib/unifi/db
@@ -346,6 +356,7 @@ jobs:
             start fixed "$@"
             test "$(timeout 60 docker wait "$server")" = 1
             docker logs "$server" > "$RUNNER_TEMP/last" 2>&1
+            grep -E "^(Home Assistant|Failed to mount|Fixture fault|mount:)" "$RUNNER_TEMP/last" || true
             grep -Fx "$msg" "$RUNNER_TEMP/last"
             if grep -E 'Home Assistant setup applied!|Setting UOS_UUID|Setting APP_VERSION|Moving UniFi Network data|Migrating to Debian' "$RUNNER_TEMP/last"; then exit 1; fi
             docker rm -v "$server" >/dev/null
@@ -353,9 +364,9 @@ jobs:
             test "$(digest)" = "$expected"
           }
           config_error='Home Assistant requires a writable app config mount at /config.'
-          vols=(-v upgrade-private:/data)
+          vols=(--mount type=volume,src=upgrade-private,dst=/data,volume-nocopy)
           check_exit "$config_error"
-          vols=(-v upgrade-private:/data -v upgrade-config:/config:ro)
+          vols=(--mount type=volume,src=upgrade-private,dst=/data,volume-nocopy --mount type=volume,src=upgrade-config,dst=/config,readonly,volume-nocopy)
           check_exit "$config_error"
           for d in /data /persistent /var/log /srv /var/lib/unifi /var/lib/mongodb /etc/rabbitmq/ssl; do
             check_exit "Failed to mount /config$d at $d. Stopping before migration." "${inject[@]}" -e "FAIL_BIND=$d" -e MODE=reject
@@ -386,7 +397,7 @@ jobs:
             if [[ "$phase" = upgrade ]]; then test "$moves" = 1; else test "$moves" = 0; fi
             echo "$phase passed. Original identity, Network site, records, moved file, inform address and migration marker verified. Moves $moves."
             stop
-            offline '
+            offline 'set -x
               test ! -e /data/unifi
               test ! -e /data/uos_uuid
               test -f /data/options.json
@@ -405,4 +416,4 @@ jobs:
         run: |
           docker rm -fv migration-check >/dev/null 2>&1 || true
           docker network rm migration-test >/dev/null 2>&1 || true
-          for v in upgrade-config upgrade-private upgrade-proof upgrade-scratch; do docker volume rm "$v" >/dev/null 2>&1 || true; done
+          for v in upgrade-config upgrade-private upgrade-proof upgrade-scratch upgrade-prefill; do docker volume rm "$v" >/dev/null 2>&1 || true; done
