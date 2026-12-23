@@ -1,0 +1,254 @@
+name: Network data upgrade on native Linux
+on:
+  push:
+    branches: [ci/verify-network-migration]
+    paths: [.github/workflows/verify-network-migration.yml]
+
+permissions: {}
+jobs:
+  upgrade:
+    name: ${{ matrix.arch }} / ${{ matrix.scenario }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        scenario: [clean, retry]
+        include:
+          - {arch: amd64, runner: ubuntu-24.04, cpu: x86_64}
+          - {arch: arm64, runner: ubuntu-24.04-arm, cpu: aarch64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      V5: cbbd1ccf0d5715afdeee5e619f748b5c82c6a952
+      BASE: ab198547154ddb38377acc3c7762997b04f48db2
+      CANDIDATE: 32e144a0cf3b0d010145ba6cc7bac6726cdd6c13
+      ARCH: ${{ matrix.arch }}
+      CPU: ${{ matrix.cpu }}
+      SCENARIO: ${{ matrix.scenario }}
+    steps:
+      - name: Verify native runner and pinned source trees
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          echo "Native $ARCH ($CPU) - $SCENARIO"
+          docker version --format '{{.Server.Version}}'
+          fetch() {
+            git init -q "$1"
+            git -C "$1" fetch -q --depth=1 --no-tags "https://github.com/$2.git" "$3"
+            git -C "$1" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$1" rev-parse HEAD)" = "$3"
+          }
+          fetch old lemker/unifi-os-server "$V5"
+          fetch original lemker/unifi-os-server "$BASE"
+          fetch fixed "$GITHUB_REPOSITORY" "$CANDIDATE"
+          git -C old rev-parse HEAD
+          git -C original rev-parse HEAD
+          git -C fixed rev-parse HEAD
+          test "$(git hash-object old/uos-entrypoint.sh)" = "e91ac8295c5e5fa5289a6a67eb766a8b9c34d67f"
+          test "$(git hash-object original/uos-entrypoint.sh)" = "5f580225ef18558b828da881a1376cf70a380548"
+          test "$(git hash-object fixed/uos-entrypoint.sh)" = "7a8e4bb4c20d073432aed9cc989653bb707641f6"
+          bash -n fixed/uos-entrypoint.sh
+          python3 -m venv "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check/bin/pip" install --disable-pip-version-check --only-binary=:all: -q pymongo==4.10.1 dnspython==2.7.0
+      - name: Reproduce the six failures on main and pass all ten checks on the candidate
+        run: |
+          set -euo pipefail
+          (cd original && python3 ../fixed/test-network-migration.py) > "$RUNNER_TEMP/before" 2>&1 && exit 1
+          grep -E '^FAIL:|^Ran |^FAILED' "$RUNNER_TEMP/before"
+          grep -q '^FAILED (failures=6)$' "$RUNNER_TEMP/before"
+          (cd fixed && python3 test-network-migration.py)
+      - name: Build both unmodified Dockerfiles and verify image architectures
+        run: |
+          set -euo pipefail
+          for src in old fixed; do
+            docker build --network=none --platform "linux/$ARCH" --pull -q -t "upgrade:$src" "$src"
+            test "$(docker image inspect -f '{{.Architecture}}' "upgrade:$src")" = "$ARCH"
+            test "$(docker run --rm --network none --entrypoint dpkg "upgrade:$src" --print-architecture)" = "$ARCH"
+            docker run --rm --network none --entrypoint bash "upgrade:$src" -ec '
+              echo "UniFi OS version $APP_VERSION"
+              dpkg-query -W unifi
+              command -v mongod || true
+              command -v mongo || true
+            '
+          done
+          df -h / | tail -1
+      - name: Start a private v5 server and write a synthetic record to its Network database
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/lib.sh" <<'CONTENT'
+          set -Eeuo pipefail
+          server=migration-check
+          paths=(persistent var/log data srv var/lib/unifi var/lib/mongodb etc/rabbitmq/ssl)
+          mounts=()
+          for path in "${paths[@]}"; do
+            mounts+=(-v "upgrade-${path//\//-}:/$path")
+          done
+          offline() {
+            docker run --rm --network none "${mounts[@]}" --entrypoint /bin/bash upgrade:fixed -euc "$1"
+          }
+          inside() { docker exec "$server" "$@"; }
+          diagnose() {
+            echo "::error::Upgrade failed at line $1 in $SCENARIO on $ARCH"
+            docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}' "$server" 2>/dev/null || true
+            docker logs "$server" 2>&1 | grep -E '^(Migrat|Moving UniFi|UniFi Network data|Setting APP_VERSION|Setting FIRMWARE_PLATFORM|Fixture fault)' | tail -15 || true
+            inside systemctl --failed --no-pager --no-legend 2>/dev/null | awk '{print $1,$2,$3,$4}' || true
+            inside systemctl is-active unifi-core unifi nginx postgresql rabbitmq-server 2>/dev/null || true
+            inside bash -c '
+              for d in /var/lib/unifi/db /data/unifi/data/db /persistent/.config/version /persistent/.migrated60; do
+                test ! -e "$d" || echo "Present $d"
+              done
+              ss -lnt | grep -E ":(27017|27117|8443|8080|443) " | awk "{print \$4}" || true
+              for u in http://127.0.0.1/api/ping https://127.0.0.1:8443/status https://127.0.0.1/; do
+                curl -ks --max-time 4 -o /dev/null -w "HTTP %{http_code} " "$u" || true
+              done
+            ' 2>/dev/null || true
+          }
+          trap 'diagnose $LINENO' ERR
+          start() {
+            local image=$1
+            shift
+            docker run -d --name "$server" --network migration-test --ip 192.0.2.10 \
+              --cgroupns host --cap-add NET_ADMIN --cap-add NET_RAW --pids-limit 65536 \
+              --add-host host.docker.internal:host-gateway --add-host host.containers.internal:host-gateway \
+              -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run:exec --tmpfs /run/lock \
+              --tmpfs /tmp:exec --tmpfs /var/lib/journal --tmpfs /var/opt/unifi/tmp:size=64m \
+              -e UOS_SYSTEM_IP=192.0.2.1 "${mounts[@]}" "$@" "upgrade:$image" >/dev/null
+          }
+          up() {
+            local started=$SECONDS
+            start "$1"
+            inside sh -ec 'if ! ip -4 route show default | grep -q .; then ip route add default via 192.0.2.254 dev eth0; fi'
+            until inside bash -ec '
+              systemctl is-active --quiet unifi-core
+              systemctl is-active --quiet unifi
+              systemctl is-active --quiet nginx
+              curl -fsS --max-time 4 -o /dev/null http://127.0.0.1/api/ping
+              curl -fkSs --max-time 4 https://127.0.0.1:8443/status | grep -q "\"ok\""
+            ' >/dev/null 2>&1 && curl --noproxy '*' -fkSs --max-time 4 -o /dev/null https://192.0.2.10/ 2>/dev/null; do
+              if [[ "$(docker inspect -f '{{.State.Running}}' "$server")" != true ]] || (( SECONDS - started > 260 )); then
+                return 1
+              fi
+              sleep 4
+            done
+            echo "$1 Core, Network API, nginx, ping and HTTPS ready after $((SECONDS-started))s"
+            inside test -s /data/uos_uuid
+          }
+          stop() {
+            docker stop --time 110 "$server" >/dev/null
+            test "$(docker inspect -f '{{.State.ExitCode}}' "$server")" != 137
+            docker rm -v "$server" >/dev/null
+          }
+          db() {
+            local pid
+            pid=$(docker inspect -f '{{.State.Pid}}' "$server")
+            test "$pid" -gt 1
+            sudo nsenter --net --target "$pid" -- "$RUNNER_TEMP/check/bin/python" "$RUNNER_TEMP/db.py" "$1"
+          }
+          identity() { inside sha256sum /data/uos_uuid; }
+          fingerprint() {
+            offline 'cd /var/lib/unifi && test -d db && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum'
+          }
+          CONTENT
+          cat > "$RUNNER_TEMP/db.py" <<'CONTENT'
+          import sys
+          from pymongo import MongoClient
+          from pymongo.errors import PyMongoError
+
+          def check(phase):
+              record = {'_id': 'upgrade-probe', 'value': 'synthetic-v5-record', 'count': 42}
+              for port in (27117, 27017):
+                  try:
+                      with MongoClient('127.0.0.1', port, directConnection=True, serverSelectionTimeoutMS=1600,
+                                       connectTimeoutMS=1300, socketTimeoutMS=5000) as client:
+                          dbpath = client.admin.command('getCmdLineOpts')['parsed']['storage']['dbPath'].rstrip('/')
+                          if not dbpath.endswith('/db') or 'unifi' not in dbpath:
+                              print('Skipped unrelated DB path')
+                              continue
+                          if 'ace' not in client.list_database_names():
+                              print('Network DB not initialised yet')
+                              continue
+                          data = client.ace.get_collection('migration_ci_probe')
+                          if phase == 'seed':
+                              data.insert_one(record)
+                          if data.find_one({'_id': record['_id']}) != record:
+                              raise SystemExit('Migration record missing or changed')
+                          print(phase, 'Network DB on', port, 'synthetic record verified')
+                          return
+                  except PyMongoError as exc:
+                      print(port, type(exc).__name__)
+              raise SystemExit('Network database unavailable')
+
+          check(sys.argv[1])
+          CONTENT
+          source "$RUNNER_TEMP/lib.sh"
+          docker network create --internal --subnet 192.0.2.0/24 --gateway 192.0.2.1 migration-test >/dev/null
+          up old
+          inside test -d /var/lib/unifi/db
+          inside test ! -e /data/unifi/data
+          inside test ! -e /persistent/.migrated60
+          inside grep -qx 'system_ip=192.0.2.1' /var/lib/unifi/system.properties
+          db seed
+          identity > "$RUNNER_TEMP/uuid"
+          inside bash -ec 'printf "legacy fixture\n" > /var/lib/unifi/ci-retained; chown unifi:unifi /var/lib/unifi/ci-retained'
+          stop
+          offline 'test -s /persistent/.config/version; grep -Eq "^[^.]+\\.[^.]+\\.v?5\\." /persistent/.config/version; test -n "$(find /var/lib/unifi/db -type f -size +0c -print -quit)"'
+          fingerprint > "$RUNNER_TEMP/original"
+          echo 'Stopped v5 cleanly and confirmed a persisted v5 installation with a real database.'
+      - name: Inject copy, sync and rename failures and compare every original file
+        if: matrix.scenario == 'retry'
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          for fault in cp sync mv; do
+            stub="$RUNNER_TEMP/$fault"
+            cat > "$stub" <<'SH'
+          #!/bin/bash
+          cmd=$(basename "$0")
+          case "$cmd:$*" in
+            "cp:-a /var/lib/unifi/. /data/unifi/data.migrating/")
+              mkdir -p /data/unifi/data.migrating
+              touch /data/unifi/data.migrating/incomplete ;;
+            "sync:"|"mv:-T /data/unifi/data.migrating /data/unifi/data") ;;
+            *) exec "/usr/bin/$cmd" "$@" ;;
+          esac
+          echo "Fixture fault $cmd" >&2
+          exit 1
+          SH
+            chmod 755 "$stub"
+            start fixed --mount "type=bind,source=$stub,destination=/usr/local/bin/$fault,readonly"
+            test "$(timeout 100 docker wait "$server")" = 1
+            docker logs "$server" 2>&1 | grep -Fx "Fixture fault $fault"
+            if docker logs "$server" 2>&1 | grep -F 'UniFi Network data moved!'; then exit 1; fi
+            docker rm -v "$server" >/dev/null
+            offline 'test ! -e /data/unifi/data; test ! -e /persistent/.migrated60; test -d /var/lib/unifi/db'
+            test "$(fingerprint)" = "$(cat "$RUNNER_TEMP/original")"
+            echo "$fault failed safely. All legacy file hashes match. Destination absent."
+          done
+      - name: Upgrade, check the record and recreate v6 on the same seven volumes
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          for phase in upgrade recreate; do
+            up fixed
+            test "$(identity)" = "$(cat "$RUNNER_TEMP/uuid")"
+            inside bash -ec '
+              test -f /persistent/.migrated60
+              test ! -e /data/unifi/data.migrating
+              test ! -e /var/lib/unifi/db
+              test ! -e /var/lib/unifi/ci-retained
+              test -d /data/unifi/data/db
+              grep -qx "legacy fixture" /data/unifi/data/ci-retained
+              grep -qx "system_ip=192.0.2.1" /data/unifi/data/system.properties
+            '
+            db "$phase"
+            moves=$(docker logs "$server" 2>&1 | grep -Fc 'UniFi Network data moved!' || true)
+            if [[ "$phase" = upgrade ]]; then test "$moves" = 1; else test "$moves" = 0; fi
+            echo "$phase passed. Identity, database record, moved file, inform address and migration marker verified."
+            stop
+          done
+          printf '### %s (%s) / %s\n\n' "$ARCH" "$CPU" "$SCENARIO" >> "$GITHUB_STEP_SUMMARY"
+          printf 'v5.1.42 → v6.0.24 → v6 recreation passed on %s. Verified the Network database record and console identity at each boot. Candidate %s.\n' "$ARCH" "$CANDIDATE" >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove disposable containers, volumes and the isolated bridge
+        if: always()
+        run: |
+          docker rm -fv migration-check >/dev/null 2>&1 || true
+          docker network rm migration-test >/dev/null 2>&1 || true
+          docker volume ls --format '{{.Name}}' | grep '^upgrade-' | xargs -r docker volume rm >/dev/null || true
