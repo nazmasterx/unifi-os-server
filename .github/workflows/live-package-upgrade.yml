@@ -1,4 +1,4 @@
-name: Time real Network recovery and compare a first-boot version guard
+name: Check a version guard using the observed pre-upgrade Network package
 on:
   push:
     branches: [ci/check-app-reinstall]
@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-        scenario: [maintainer, compatibility, guarded]
+        scenario: [maintainer, compatibility]
         include:
           - {arch: amd64, runner: ubuntu-24.04, cpu: x86_64}
           - {arch: arm64, runner: ubuntu-24.04-arm, cpu: aarch64}
@@ -43,7 +43,7 @@ jobs:
           case "$SCENARIO" in
             maintainer) fetch fixed lemker/unifi-os-server 544b3af3482af8639ce48d0293787fdf5389a406
               blob=e8a6b553bcb14bace66c5d984af6920c2fabfe76 ;;
-            compatibility|guarded) fetch fixed "$GITHUB_REPOSITORY" "$CANDIDATE"
+            compatibility) fetch fixed "$GITHUB_REPOSITORY" "$CANDIDATE"
               blob=88ab685f2d403fec5cc9587b56e042d4de9a12b3 ;;
             *) exit 1 ;;
           esac
@@ -92,24 +92,35 @@ jobs:
               grep -Eio 'start operation timed out|stop-sigterm timed out|timed out|failed with result|stopped unifi|stopping unifi|started unifi|CI skipped the old Network version|deadlock|[a-z.-]+: failed|permission denied|download failed|unsupported|not found|lock held' | sort | uniq -c || true
           }
           confirm_network() {
-            local data reported
-            for n in {1..60}; do
+            local pid
+            for n in {1..50}; do
               if inside systemctl is-active --quiet unifi &&
                 [[ "$(inside dpkg-query -W -f '${Status}' unifi)" = "install ok installed" ]] &&
                 [[ "$(package)" = "$TARGET" ]] &&
-                inside bash -ec 'ss -lnt | grep -q ":8080 "; ss -lnt | grep -q ":8443 "' &&
-                data=$(inside curl -kfsS --max-time 4 https://127.0.0.1:8443/status 2>/dev/null) &&
-                reported=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["meta"]["server_version"])' <<<"$data" 2>/dev/null) &&
-                [[ "$reported" = "${TARGET%%-*}" ]] &&
+                inside bash -ec '
+                  pid=$(systemctl show unifi -p MainPID --value)
+                  test "$pid" -gt 1
+                  test "$(cat /proc/"$pid"/comm)" = java
+                  ss -lnt | grep -q ":8080 "
+                  ss -lnt | grep -q ":8443 "
+                  systemctl is-active --quiet unifi-core
+                  systemctl is-active --quiet nginx
+                ' &&
                 [[ "$(inside curl -fsS --max-time 4 -o /dev/null -w '%{http_code}' http://127.0.0.1/api/ping)" = 204 ]] &&
                 [[ "$(curl --noproxy '*' -fkSs --max-time 4 -o /dev/null -w '%{http_code}' https://192.0.2.10/ 2>/dev/null)" = 200 ]]; then
-                echo "Network /status confirmed $reported, both ports ready, package installed, ping 204, HTTPS 200"
+                pid=$(inside systemctl show unifi -p MainPID --value)
+                inside runuser -u unifi -- bash -ec '
+                  sockets=$(ss -lntp)
+                  for port in 8080 8443; do
+                    grep -F ":$port " <<<"$sockets" | grep -F "pid=$1," >/dev/null
+                  done
+                ' shell "$pid" || return 1
+                echo "Installed $TARGET. Network service JVM owns both 8080 and 8443. Ping 204 and HTTPS 200."
                 return 0
               fi
               sleep 4
             done
-            echo 'Network version or service unavailable'
-            inside curl -kfsS --max-time 4 https://127.0.0.1:8443/status 2>/dev/null | grep -Eo '"server_version" *: *"[0-9.]+"' || true
+            echo 'Network service or installed package unavailable'
             return 1
           }
           diagnose() {
@@ -341,7 +352,8 @@ jobs:
           test "$(package)" = "$TARGET"
           verify_cache bullseye
           test "$(identity)" = "$(cat "$RUNNER_TEMP/uuid")"
-          inside curl -kfsS --max-time 4 https://127.0.0.1:8443/status 2>/dev/null | grep -Eo '"server_version" *: *"[0-9.]+"' || true
+          package > "$RUNNER_TEMP/observed-version"
+          test "$(cat "$RUNNER_TEMP/observed-version")" = "$TARGET"
           db recreate-updated-v5
           inside bash -ec 'grep -Eq "^[^.]+\.[^.]+\.v?5\." /persistent/.config/version; test ! -e /persistent/.migrated60'
           stop
@@ -353,15 +365,20 @@ jobs:
           # Avoid running the known older Network instance while its replacement is queued.
           cat > "$RUNNER_TEMP/guard.sh" <<'GUARD'
           #!/bin/sh
-          if grep -qx unifi /persistent/.migrated60-apps 2>/dev/null &&
-             [ "$(dpkg-query -W -f '${Version}' unifi)" = 10.6.109-36013-1 ]; then
-            echo "CI skipped the old Network version"
+          # The package worker owns the queue. Network needs only the known-good v5 version.
+          current=$(dpkg-query -W -f '${Version}' unifi) || exit 255
+          previous=$(cat /usr/local/share/observed-version) || exit 255
+          if dpkg --compare-versions "$current" lt "$previous"; then
+            echo "skip $current" >> /opt/ci-guard-result || exit 255
             exit 1
           fi
+          echo "allow $current" >> /opt/ci-guard-result || exit 255
           exit 0
           GUARD
           printf '%s\n' '[Service]' 'ExecCondition=/bin/sh /usr/local/bin/check-version-ci' > "$RUNNER_TEMP/guard.conf"
-          chmod 644 "$RUNNER_TEMP"/guard.{sh,conf}
+          chmod 644 "$RUNNER_TEMP"/guard.{sh,conf} "$RUNNER_TEMP/observed-version"
+          # Empty audit file for this disposable VM only. The condition runs as the Network user.
+          install -m 0622 /dev/null "$RUNNER_TEMP/guard-result"
           for phase in upgrade offline-recreate; do
             if [[ "$phase" = offline-recreate ]]; then
               docker network rm migration-test >/dev/null
@@ -369,14 +386,16 @@ jobs:
               test "$(docker network inspect -f '{{.Internal}}' migration-test)" = true
             fi
             opts=()
-            if [[ "$phase" = upgrade && "$SCENARIO" = guarded ]]; then
+            if [[ "$phase" = upgrade ]]; then
+              opts+=(-v "$RUNNER_TEMP/observed-version:/usr/local/share/observed-version:ro")
+              opts+=(-v "$RUNNER_TEMP/guard-result:/opt/ci-guard-result:rw")
               opts+=(-v "$RUNNER_TEMP/guard.conf:/etc/systemd/system/unifi.service.d/70-version-guard.conf:ro")
               opts+=(-v "$RUNNER_TEMP/guard.sh:/usr/local/bin/check-version-ci:ro")
             fi
             if [[ "$phase" = upgrade ]]; then
               started=$SECONDS
               start fixed "${opts[@]}"
-              for attempt in {1..150}; do
+              for attempt in {1..90}; do
                 state=$(inside systemctl show uos-reinstall-apps.service -p ActiveState --value 2>/dev/null || true)
                 if [[ "$state" = failed ]]; then diagnose "$LINENO"; exit 1; fi
                 if [[ "$state" = inactive ]] && inside test -f /persistent/.migrated60 &&
@@ -393,9 +412,9 @@ jobs:
               echo "Reinstall check at $((SECONDS-started))s"
               progress
               test "$state" = inactive
-              if [[ "$SCENARIO" = guarded ]]; then
-                inside journalctl -b -u unifi.service --no-pager | grep -F 'CI skipped the old Network version' || echo 'No early start observed in journal'
-              fi
+              grep -Ex '(allow|skip) [0-9.-]+' "$RUNNER_TEMP/guard-result"
+              grep -qx 'skip 10.6.109-36013-1' "$RUNNER_TEMP/guard-result"
+              grep -Fxq "allow $TARGET" "$RUNNER_TEMP/guard-result"
               inside systemctl show uos-reinstall-apps.service -p Result -p ExecMainStatus -p ExecMainStartTimestampMonotonic
               test "$(inside systemctl show uos-reinstall-apps.service -p ExecMainStartTimestampMonotonic --value)" -gt 0
               test "$(inside systemctl show uos-reinstall-apps.service -p Result --value)" = success
@@ -403,6 +422,8 @@ jobs:
               up fixed
               inside test ! -e /etc/systemd/system/uos-reinstall-apps.service
               inside test ! -e /etc/systemd/system/unifi.service.d/70-version-guard.conf
+              inside test ! -e /usr/local/share/observed-version
+              inside test ! -e /usr/local/bin/check-version-ci
             fi
             confirm_network
             inside test ! -e /persistent/.migrated60-apps
@@ -418,7 +439,7 @@ jobs:
             db "$phase"
             stop
             snapshot upgrade-data "snapshot-$phase" unifi/data/db
-            echo "Passed $phase with $TARGET on $ARCH ($SCENARIO). Same site, identity and two database records." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "First-boot guard experiment. Passed $phase with $TARGET on $ARCH ($SCENARIO). Same site, identity and two database records." | tee -a "$GITHUB_STEP_SUMMARY"
           done
       - name: Remove this job's test resources
         if: always()
