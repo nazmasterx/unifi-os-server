@@ -14,6 +14,8 @@ import unittest
 
 SOURCE = Path("uos-entrypoint.sh").read_text(encoding="utf-8")
 MIGRATE = SOURCE.split("# Migration to Trixie", 1)[1].split("# Log v5 mounts", 1)[0]
+GUARD = SOURCE[SOURCE.index("# Keep the bundled Network"):SOURCE.index("# Reinstall apps recorded")]
+HELPER = Path("uos-network-version.sh").read_text()
 UNIT = SOURCE.split("uos-reinstall-apps.service <<'EOF'\n", 1)[1].split("\nEOF", 1)[0]
 # This unit uses line continuations and systemd's literal dollar escape.
 COMMAND = UNIT.split("ExecStart=", 1)[1].split("\n\n[Install]", 1)[0]
@@ -31,7 +33,9 @@ echo() {
 STUBS = """
 chown() { :; }
 dpkg-query() {
-    if [[ "${!#}" == bundled ]]; then
+    if [[ "${!#}" == unifi ]]; then
+        command dpkg-query "$@"
+    elif [[ "${!#}" == bundled ]]; then
         if [[ "$*" == *Status* ]]; then echo 'install ok installed'; else echo 1.0; fi
     else return 1; fi
 }
@@ -45,9 +49,13 @@ uos() {
 
 
 def sandbox(script):
+    script = script.replace("/usr/local/sbin/uos-network-version", "./version-check")
+    script = script.replace("/run/systemd/", "./run/systemd/")
     script = script.replace("/persistent", "./state").replace("/var/lib/", "./lib/")
     script = script.replace("/var/log/", "./log/").replace("/data/", "./data/")
-    if re.search(r"""(?:^|[\s"'=<>])/[a-zA-Z0-9_.-]""", script.replace("/dev/null", ""), re.M):
+    paths = script.replace("/dev/null", "").replace("ExecCondition=/bin/bash ", "")
+    paths = paths.replace("'/^unifi=/p'", "")
+    if re.search(r"""(?:^|[\s"'=<>])/[a-zA-Z0-9_.-]""", paths, re.M):
         raise ValueError("Unrecognised absolute path in fixture")
     return script
 
@@ -68,12 +76,12 @@ class ReinstallTests(unittest.TestCase):
         (self.actions / "one").write_text("unpack\n")
         (self.actions / "two").write_text("unpack\n")
 
-    def invoke(self, worker=False, hook="", **extra):
-        script = STUBS + hook + "\n" + sandbox(RETRY if worker else MIGRATE)
+    def invoke(self, worker=False, hook="", code=MIGRATE, **extra):
+        script = STUBS + hook + "\n" + sandbox(RETRY if worker else code)
         return subprocess.run([SHELL, FLAGS if worker else "-c", script],
                               text=True, capture_output=True, cwd=self.root,
                               stdin=subprocess.DEVNULL, timeout=10,
-                              env=dict(PATH=os.defpath, LC_ALL="C", APP_MODEL="UOSSERVER", **extra))
+                              env=dict(PATH=str(self.root) + os.pathsep + os.defpath, LC_ALL="C", APP_MODEL="UOSSERVER", **extra))
 
     def check_migration_error(self, hook):
         self.queue.write_text("previous\n")
@@ -234,6 +242,164 @@ class ReinstallTests(unittest.TestCase):
         self.assertEqual(result.stdout, "install one\ninstall two\n")
         self.assertEqual(self.queue.read_text(), "one\n")
         self.assertEqual(self.invoke(worker=True).returncode, 0)
+        self.assertFalse(self.queue.exists())
+
+
+class NetworkTests(unittest.TestCase):
+    # Reuse the disposable filesystem and the entrypoint and worker runners.
+    setUp = ReinstallTests.setUp
+    invoke = ReinstallTests.invoke
+    old = "10.6.109-36013-1"
+    target = "10.6.111-36015-1"
+
+    def network(self):
+        for file in self.actions.iterdir():
+            file.unlink()
+        (self.root / "version-check").write_text(sandbox(HELPER))
+        query = self.root / "dpkg-query"
+        query.write_text("""#!/bin/bash
+[[ ${!#} == unifi ]] || exit 1
+if [[ "$*" == *Status* ]]; then cat status; else cat version; fi
+""")
+        query.chmod(0o755)
+        self.dropin = self.root / "run/systemd/system/unifi.service.d/70-uos-migration.conf"
+        self.installed(self.old)
+        self.record = f"unifi={self.target}\n"
+        return self.archive(self.target)
+
+    def installed(self, version, state="installed"):
+        (self.root / "version").write_text(version)
+        (self.root / "status").write_text(f"install ok {state}")
+
+    def archive(self, version, distro="bullseye", name="unifi", arch="all"):
+        folder = self.state / "dpkg" / distro
+        for path in ("actions", "packages"):
+            (folder / path).mkdir(exist_ok=True, parents=True)
+        (folder / "actions/unifi").write_text("unpack\n")
+        control = self.root / "pkg/DEBIAN/control"
+        control.parent.mkdir(parents=True, exist_ok=True)
+        control.write_text(f"Package: {name}\nVersion: {version}\nArchitecture: {arch}\n"
+                           "Maintainer: Test <test@example.invalid>\nDescription: test package\n")
+        deb = folder / "packages" / f"unifi_{version}_{arch}.deb"
+        subprocess.run(["dpkg-deb", "--build", "--root-owner-group", "pkg", str(deb)],
+                       cwd=self.root, check=True, stdout=subprocess.DEVNULL)
+        return deb
+
+    def migrate(self):
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.queue.read_text(), self.record)
+        self.assertFalse(self.cache.exists())
+        self.assertTrue(self.marker.exists())
+
+    def start(self):
+        guard = self.invoke(code=GUARD)
+        self.assertEqual(guard.returncode, 0, guard.stderr)
+        command = self.dropin.read_text().split("ExecCondition=", 1)[1]
+        return subprocess.run(shlex.split(command), cwd=self.root, text=True, capture_output=True,
+                              env=dict(PATH=str(self.root) + os.pathsep + os.defpath))
+
+    def test_offline_retry_then_installed_and_cached(self):
+        self.network()
+        self.migrate()
+        self.assertEqual(self.start().returncode, 1)
+        worker = self.invoke(worker=True, FAIL="unifi")
+        self.assertEqual(worker.returncode, 1)
+        self.assertEqual(worker.stdout, "install unifi\n")
+        self.assertEqual(self.queue.read_text(), self.record)
+        self.dropin.unlink()
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual(self.start().returncode, 1)
+        self.installed(self.target, "half-configured")
+        self.assertEqual(self.start().returncode, 0)
+        self.archive(self.target, "trixie")
+        self.assertEqual(self.invoke(worker=True).returncode, 1)
+        self.assertEqual(self.queue.read_text(), self.record)
+        self.installed(self.target)
+        worker = self.invoke(worker=True)
+        self.assertEqual(worker.returncode, 0, worker.stderr)
+        self.assertEqual(worker.stdout, "")
+        self.assertFalse(self.queue.exists())
+        self.assertEqual(self.invoke(code=GUARD).returncode, 0)
+        self.assertFalse(self.dropin.exists())
+
+    def test_zero_exit_without_complete_upgrade_still_retries(self):
+        self.network()
+        self.migrate()
+        self.queue.write_text("one\n" + self.record + "two\n")
+        worker = self.invoke(worker=True)
+        self.assertEqual(worker.stdout, "install one\ninstall unifi\ninstall two\n")
+        self.assertEqual(worker.returncode, 1)
+        self.assertEqual(self.queue.read_text(), self.record)
+        self.installed(self.target)
+        self.assertEqual(self.invoke(worker=True).returncode, 1)
+        self.archive(self.old, "trixie")
+        self.assertEqual(self.invoke(worker=True).returncode, 1)
+        self.assertEqual(self.queue.read_text(), self.record)
+
+    def test_newer_installer_result_satisfies_minimum(self):
+        self.network()
+        self.migrate()
+        version = "10.6.112-1"
+        self.archive(version, "trixie")
+        result = self.invoke(worker=True, hook=f'uos() {{ echo {version} > version; }}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.queue.exists())
+
+    def test_ambiguous_cache_requires_repair(self):
+        self.network()
+        other = self.archive("10.6.112-1")
+        self.queue.write_text("previous\n")
+        self.assertNotEqual(self.invoke().returncode, 0)
+        self.assertEqual(self.queue.read_text(), "previous\n")
+        self.assertFalse(self.marker.exists())
+        other.unlink()
+        self.migrate()
+
+    def test_bad_archive_never_discards_cache(self):
+        deb = self.network()
+        deb.unlink()
+        self.assertNotEqual(self.invoke().returncode, 0)
+        self.archive(self.target, name="unrelated")
+        self.assertNotEqual(self.invoke().returncode, 0)
+        deb.unlink()
+        foreign = self.archive(self.target, arch="s390x" if os.uname().machine != "s390x" else "amd64")
+        self.assertNotEqual(self.invoke().returncode, 0)
+        foreign.unlink()
+        self.archive(self.target).write_bytes(b"damaged")
+        self.assertNotEqual(self.invoke().returncode, 0)
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(deb.read_bytes(), b"damaged")
+        self.archive(self.target).rename(deb.with_name("unifi_1.0_all.deb"))
+        self.migrate()
+
+    def test_current_or_newer_image_needs_no_guard(self):
+        self.network()
+        self.installed(self.target)
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertFalse(self.queue.exists())
+        self.assertEqual(self.invoke(code=GUARD).returncode, 0)
+        self.assertFalse(self.dropin.exists())
+
+    def test_failed_query_prevents_start(self):
+        self.network()
+        self.migrate()
+        (self.root / "version").unlink()
+        self.assertNotEqual(self.start().returncode, 0)
+
+    def test_duplicate_or_invalid_version_record_stops_setup(self):
+        self.network()
+        for bad in ("unifi=\n", "unifi=10.6;false\n", self.record * 2):
+            self.queue.write_text(bad)
+            self.assertNotEqual(self.invoke(code=GUARD).returncode, 0)
+            self.assertFalse(self.dropin.exists())
+
+    def test_plain_pending_queue_stays_compatible(self):
+        self.network()
+        self.queue.write_text("unifi\n")
+        self.assertEqual(self.invoke(code=GUARD).returncode, 0)
+        self.assertFalse(self.dropin.exists())
+        self.assertEqual(self.invoke(worker=True).stdout, "install unifi\n")
         self.assertFalse(self.queue.exists())
 
 
