@@ -15,6 +15,10 @@ cached_version() {
         version=$(dpkg-deb -f "$deb" Version) || return 1
         dpkg --validate-version "$version" || return 1
         [[ -z "$previous" || "$previous" = "$version" ]] || return 1
+        # The control metadata can survive a truncated package payload.
+        if [ "$1" = trixie ]; then
+            dpkg-deb --contents "$deb" >/dev/null || return 1
+        fi
         previous=$version
     done
     [ -n "$previous" ] || return 1
