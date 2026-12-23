@@ -43,7 +43,8 @@ jobs:
           package main
 
           import ("net"; "fmt"; "os")
-          const (ipv4=iota;ipv6)
+          type ipVersion string
+          const (ipv4 ipVersion="4"; ipv6 ipVersion="6")
           func main(){
             ip:=net.ParseIP(os.Args[1])
             if ip==nil || !ip.IsPrivate(){panic("lab backend missing")}
@@ -283,6 +284,7 @@ jobs:
           backend=$(d inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$server")
           gateway=$(d inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' "$server")
           echo "Adapter observation uses bridge gateway $gateway and backend $backend"
+          touch old.log observe.log
           sudo nsenter --net="/proc/$netpid/ns/net" -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs timeout 60 python3 observe.py > observe.log &
           sudo nsenter --net=/run/netns/uos-server -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs timeout 60 ./fixture24 "$backend" > old.log &
           for i in {1..50}; do
