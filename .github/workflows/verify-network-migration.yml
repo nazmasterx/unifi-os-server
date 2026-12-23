@@ -97,6 +97,11 @@ jobs:
               for d in /var/lib/unifi/db /data/unifi/data/db /persistent/.config/version /persistent/.migrated60; do
                 test ! -e "$d" || echo "Present $d"
               done
+                for file in /var/lib/unifi/system.properties /data/unifi/data/system.properties; do
+                  if test -f "$file"; then
+                    grep -E "^is_default=(true|false)$" "$file" || echo "Setup flag absent"
+                  fi
+                done
               ss -lnt | grep -E ":(27017|27117|8443|8080|443) " | awk "{print \$4}" || true
                 for log in /usr/lib/unifi/logs/server.log /var/log/unifi/server.log /data/unifi/logs/server.log; do
                   if test -r "$log"; then
@@ -208,8 +213,8 @@ jobs:
                           intact = control.find_one({'_id': record['_id']}) == record
                           print('Network collections', len(client.ace.list_collection_names()), 'site exists', bool(site),
                                 'original site', same, 'Network marker', valid, 'control DB marker', intact, flush=True)
-                          if not valid or not intact:
-                              raise SystemExit('Migration record missing or changed')
+                          if not valid or not intact or not same:
+                              raise SystemExit('Network record, default site or control record missing or changed')
                           print(phase, 'Network DB on', port, 'synthetic record verified')
                           return
                   except PyMongoError as exc:
@@ -231,9 +236,26 @@ jobs:
           inside bash -ec 'printf "legacy fixture\n" > /var/lib/unifi/ci-retained; chown unifi:unifi /var/lib/unifi/ci-retained'
           stop
           snapshot upgrade-var-lib-unifi offline-v5 db
+          # A factory-default v5 installation reinitialises the Network database even
+          # on a v5-to-v5 restart. Model a configured site on the stopped test volume.
+          # Leave MongoDB, the entrypoints and all application binaries unchanged.
+          offline '
+            cfg=/var/lib/unifi/system.properties
+            test -s "$cfg"
+            if grep -q "^is_default=" "$cfg"; then
+              grep -E "^is_default=(true|false)$" "$cfg"
+              sed -i "s/^is_default=.*/is_default=false/" "$cfg"
+            else
+              echo "No existing is_default flag in fresh v5"
+              printf "\nis_default=false\n" >> "$cfg"
+            fi
+            test "$(grep -cx is_default=false "$cfg")" = 1
+            echo "Configured Network test fixture on the stopped v5 volume"
+          '
           if [[ "$SCENARIO" = retry ]]; then
             echo 'Recreate v5 as a control before injecting failures'
             up old
+            inside grep -qx 'is_default=false' /var/lib/unifi/system.properties
             db control-v5
             test "$(identity)" = "$(cat "$RUNNER_TEMP/uuid")"
             stop
@@ -285,6 +307,7 @@ jobs:
               test -d /data/unifi/data/db
               grep -qx "legacy fixture" /data/unifi/data/ci-retained
               grep -qx "system_ip=192.0.2.1" /data/unifi/data/system.properties
+              grep -qx "is_default=false" /data/unifi/data/system.properties
             '
             db "$phase"
             moves=$(docker logs "$server" 2>&1 | grep -Fc 'UniFi Network data moved!' || true)
