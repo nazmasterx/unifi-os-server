@@ -254,7 +254,7 @@ if [ -s /persistent/.migrated60-apps ]; then
 [Unit]
 Description=Reinstall UniFi OS apps after migration to Debian 13
 ConditionPathExists=/persistent/.migrated60-apps
-After=unifi-core.service uos-agent.service
+After=unifi-core.service uos-agent.service ubnt-dpkg-restore.service
 Wants=network-online.target
 
 [Service]
