@@ -148,6 +148,19 @@ if [ ! -f /persistent/.migrated60 ]; then
                     app=${action##*/}
                     operation=$(cat "$action") || exit 1
                     [ "$operation" == "unpack" ] || continue
+                    [[ "$app" =~ ^[a-z0-9][a-z0-9+.-]+$ ]] || exit 1
+                    # Publish Network's minimum version and its retry in one rename.
+                    if [[ "$APP_MODEL" == UOSSERVER && "$app" == unifi ]]; then
+                        minimum=$(bash /usr/local/sbin/uos-network-version previous) || exit 1
+                        shipped=$(dpkg-query -W -f '${Version}' unifi) || exit 1
+                        dpkg --validate-version "$shipped" || exit 1
+                        if dpkg --compare-versions "$shipped" lt "$minimum"; then
+                            echo "unifi=$minimum" >> "$pending" || exit 1
+                        elif [ "$?" -ne 1 ]; then
+                            exit 1
+                        fi
+                        continue
+                    fi
                     # dpkg-query returns 1 for a missing package, 2 for fatal errors.
                     status=$(dpkg-query -W -f '${Status}' -- "$app" 2>/dev/null) || [ "$?" -eq 1 ] || exit 1
                     if [ "$status" != "install ok installed" ]; then
@@ -211,6 +224,24 @@ if [[ -f /persistent/.migrated60 && -z "${SUPERVISOR_TOKEN:-}" ]]; then
     done
 fi
 
+# Keep the bundled Network service away from a newer database while the
+# reinstall is pending. Rebuild this runtime-only condition on every retry.
+if [ "$APP_MODEL" = UOSSERVER ]; then
+    dropin=/run/systemd/system/unifi.service.d/70-uos-migration.conf
+    queue=/persistent/.migrated60-apps
+    rm -f "$dropin" || exit 1
+    if [ -s "$queue" ]; then
+        record=$(sed -n '/^unifi=/p' "$queue") || exit 1
+        if [ -n "$record" ]; then
+            minimum=${record#unifi=}
+            dpkg --validate-version "$minimum" || exit 1
+            mkdir -p "${dropin%/*}" || exit 1
+            printf '%s\n' '[Service]' \
+                "ExecCondition=/bin/bash /usr/local/sbin/uos-network-version start $minimum" > "$dropin" || exit 1
+        fi
+    fi
+fi
+
 # Reinstall apps recorded during the migration from their Debian 13 builds
 # Failed apps stay in the list and are retried on next boot
 if [ -s /persistent/.migrated60-apps ]; then
@@ -228,7 +259,12 @@ TimeoutStartSec=30min
 ExecStart=/bin/bash -ec 'queue=/persistent/.migrated60-apps; \
     rm -f "$$queue.failed"; \
     while read -r app; do \
-        uos runnable install "$$app" </dev/null || echo "$$app" >> "$$queue.failed"; \
+        if [[ "$$app" == unifi=* ]]; then \
+            check=(bash /usr/local/sbin/uos-network-version ready "$${app#unifi=}"); \
+            "$${check[@]}" || { uos runnable install unifi </dev/null && "$${check[@]}"; } || echo "$$app" >> "$$queue.failed"; \
+        else \
+            uos runnable install "$$app" </dev/null || echo "$$app" >> "$$queue.failed"; \
+        fi; \
     done < "$$queue"; \
     if [ -f "$$queue.failed" ]; then \
         sync "$$queue.failed"; \
