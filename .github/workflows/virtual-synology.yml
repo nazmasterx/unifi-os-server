@@ -1,0 +1,456 @@
+name: Virtual Synology upgrade and rollback
+on:
+  push:
+    branches: [ci/verify-bridge-248]
+    paths: [.github/workflows/virtual-synology.yml]
+
+permissions:
+  actions: read
+jobs:
+  lab:
+    name: One bridged UniFi container on Docker 24.0.2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    env:
+      CPU: x86_64
+      BASE: ab198547154ddb38377acc3c7762997b04f48db2
+      IMAGE: unifi-os-server:6.0.24-discovery-c6524a93
+      EXPECTED: sha256:6703123deea33ad341328a3446d9589cdfa3434fc210a373d78d668df24a653f
+    steps:
+      - name: Verify the exact AMD64 archive from run 51473253027
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          curl -fsSL --proto '=https' --retry 3 --max-time 240 -o release.zip \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/17720309570/zip"
+          echo 'a8c1f4ab8753a2996f3d085f5884e7eaa67eca555f5c4f4ca429c7c2c41d085f  release.zip' | sha256sum -c -
+          unzip -q release.zip -d archive
+          cd archive
+          echo '6ca74c6107ac593950ae2dbbf4d264dbcb39a8cf50b0811951bed6b4c1afd253  unifi-os-server-amd64.tar.gz' | sha256sum -c -
+          test "$(tail -1 BUILD.txt)" = "$IMAGE"
+          cat BUILD.txt
+      - name: Prepare the unmodified 6.0.24 baseline and Docker with Compose 2.20.1
+        run: |
+          set -euo pipefail
+          git init -q upstream
+          git -C upstream fetch -q --no-tags --depth=1 https://github.com/lemker/unifi-os-server.git "$BASE"
+          git -C upstream checkout -q --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$BASE"
+          grep -F 'APP_VERSION="6.0.24"' upstream/Dockerfile
+          docker build --pull --network=none -t lab/upstream:local upstream
+          # 24.0.2 predates the .sha256 sidecars. Compare each executable with
+          # the Docker Official Image, which is only unpacked and never run.
+          lab="$RUNNER_TEMP/udp24"
+          mkdir -p "$lab/config/cli-plugins" "$lab/check"
+          docker pull docker:24.0.2-dind
+          ref=$(docker create docker:24.0.2-dind)
+          trap 'docker rm -v "$ref" >/dev/null' EXIT
+
+          (
+            cd "$lab"
+            curl --proto '=https' -fsS --retry 3 --max-time 180 -o docker.tgz \
+              "https://download.docker.com/linux/static/stable/$CPU/docker-24.0.2.tgz"
+            sha256sum docker.tgz
+            tar --no-same-owner -xzf docker.tgz
+            for binary in docker/*; do
+              test -f "$binary" && test ! -L "$binary"
+              docker cp "$ref:/usr/local/bin/${binary##*/}" check/
+            done
+            (cd check && sha256sum *) > reference.sha256
+            (cd docker && sha256sum --check ../reference.sha256)
+            docker/dockerd --version
+            docker/docker --version
+          )
+          (
+            cd "$lab/config/cli-plugins"
+            url=https://github.com/docker/compose/releases/download/v2.20.1
+            file=docker-compose-linux-x86_64
+            for asset in "$file" "$file.sha256"; do
+              curl -fsSL --proto '=https' --retry 3 -o "$asset" "$url/$asset"
+            done
+            echo "$(awk 'NR==1 {print $1}' "$file.sha256")  $file" | sha256sum -c -
+            mv "$file" docker-compose
+            chmod +x docker-compose
+          )
+          export DOCKER_CONFIG="$lab/config"
+          "$lab/docker/docker" compose version
+          "$lab/docker/docker" compose -f upstream/docker-compose.yaml config --format json > template.json
+          cat > client.py <<'PY'
+          """Run inside one isolated test LAN client namespace. Only the MAC goes to stdout."""
+          import argparse
+          import ipaddress
+          import socket
+          import struct
+          import sys
+
+          HOST = "192.0.2.203"
+          PROBES = (("01000000", "0100"), ("02080000", "0209"))
+          INVALID = (("010000", None), ("0208000000", None), ("02070000", None))
+
+
+          def validate(packet, header, port):
+              if packet[:2] != bytes.fromhex(header) or int.from_bytes(packet[2:4], "big") != len(packet) - 4:
+                  raise ValueError("incorrect response opcode or payload length")
+              fields, pos = {}, 4
+              while pos < len(packet):
+                  tag, size = struct.unpack_from("!BH", packet, pos)
+                  pos += 3
+                  if pos + size > len(packet):
+                      raise ValueError(f"truncated TLV {tag}")
+                  fields.setdefault(tag, []).append(packet[pos:pos + size])
+                  pos += size
+              if b"UOSSERVER" not in fields.get(12, []) + fields.get(21, []):
+                  raise ValueError("missing UOSSERVER model")
+              mac, = fields.get(1, [])
+              if len(mac) != 6:
+                  raise ValueError("invalid MAC")
+              for tag in (2, 47):
+                  if fields.get(tag) != [mac + socket.inet_aton(HOST)]:
+                      raise ValueError(f"incorrect MAC or advertised address in TLV {tag}")
+              if fields.get(15) != [struct.pack("!HH", 1, port)]:
+                  raise ValueError(f"expected HTTPS port {port}")
+              return mac
+
+
+          def main():
+              parser = argparse.ArgumentParser()
+              parser.add_argument("mode", choices=("directed", "broadcast"))
+              parser.add_argument("expected", choices=("reply", "quiet"))
+              parser.add_argument("client", type=ipaddress.IPv4Address)
+              parser.add_argument("port", type=int)
+              parser.add_argument("--malformed", action="store_true")
+              args = parser.parse_args()
+              if args.malformed and args.expected != "quiet":
+                  parser.error("--malformed requires quiet")
+              if args.client not in ipaddress.ip_network("192.0.2.0/24").hosts() or str(args.client) == HOST:
+                  parser.error("expected a test LAN client")
+              if not 1 <= args.port <= 65535:
+                  parser.error("invalid HTTPS port")
+              target = "255.255.255.255" if args.mode == "broadcast" else HOST
+              probes = INVALID if args.malformed else PROBES
+              label = f"{args.client} {args.mode} {'malformed' if args.malformed else 'valid'}"
+              mac = None
+              with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                  sock.bind((str(args.client), 41111))  # Same source port on both clients.
+                  sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                  sock.settimeout(1.5)
+                  for query, header in probes:
+                      sock.sendto(bytes.fromhex(query), (target, 10001))
+                      if args.expected == "quiet":
+                          continue
+                      try:
+                          packet, peer = sock.recvfrom(65535)
+                      except socket.timeout:
+                          sys.exit(f"{label} no reply to {query}")
+                      if peer != (HOST, 10001):
+                          sys.exit(f"{label} unexpected peer {peer}")
+                      current = validate(packet, header, args.port)
+                      if mac is not None and mac != current:
+                          sys.exit(f"{label} MAC changed between probes")
+                      mac = current
+                  sock.settimeout(1.5 if args.expected == "quiet" else 0.15)
+                  try:
+                      _, peer = sock.recvfrom(65535)
+                  except socket.timeout:
+                      pass
+                  else:
+                      sys.exit(f"{label} unexpected datagram from {peer}")
+              print(f"{label} {len(probes) if mac else 0}/{len(probes)} replies", file=sys.stderr)
+              if mac:
+                  print(mac.hex(":"))
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+          cat > configure.py <<'PY'
+          import json, os, pathlib, sys
+          data, phase = sys.argv[1:]
+          s = json.loads(pathlib.Path("template.json").read_text())["services"]["unifi-os-server"]
+          assert s["container_name"] == "unifi-os-server" and s["image"] == "ghcr.io/lemker/unifi-os-server:latest"
+          s["image"] = os.environ["IMAGE"] if phase in ("upgrade","recreate") else "lab/upstream:local"
+          s["restart"] = "no"
+          s.pop("networks", None)
+          s["healthcheck"]["interval"] = "10s"
+          s["stop_grace_period"] = "60s"
+          host = "192.0.2.203"
+          s["environment"].update(TZ="Europe/London", HARDWARE_PLATFORM="synology", UOS_SYSTEM_IP=host)
+          assert len(s["volumes"]) == 8
+          for v in s["volumes"]:
+              assert v["type"] == "bind"
+              if v["target"] == "/sys/fs/cgroup":
+                  assert v["source"] == v["target"]
+                  continue
+              assert v["source"].startswith("/path/to/unifi-os-server/")
+              v["source"] = str(pathlib.Path(data) / pathlib.Path(v["source"]).name)
+          s["ports"] = [f"{host}:11443:443/tcp", "8080:8080/tcp", "6789:6789/tcp",
+                        "3478:3478/udp", "5514:5514/udp", "10001:10002/udp"]
+          if phase in ("upgrade", "recreate"):
+              s["environment"].update(UOS_MANAGEMENT_IP=host, UOS_MANAGEMENT_PORT="11443",
+                                      UOS_DISCOVERY_PROXY_WINDOW="true")
+          if phase == "upgrade":
+              s["environment"].update(UOS_DISCOVERY_CIDRS="192.0.2.151/32", UOS_CLOUD_REPORT_OVERRIDE="true")
+          pathlib.Path("lab.json").write_text(json.dumps({"services":{"unifi-os-server":s}}))
+          PY
+      - name: Boot stock, upgrade, recreate with only local discovery and roll back
+        run: |
+          set -Eeuo pipefail
+          phase=setup
+          trap 'echo "::error::Virtual lab stopped in $phase at line $LINENO"' ERR
+          lab="$RUNNER_TEMP/uos-engine"
+          data="$RUNNER_TEMP/compose-data"
+          mkdir -p "$lab" "$data"
+          sock="unix://$lab/docker.sock"
+          # All test traffic stays on an internal switch with no physical uplink.
+          sudo ip netns add uos-switch
+          sudo ip -n uos-switch link add sw type bridge
+          sudo ip -n uos-switch link set sw up
+          for end in server 151 152; do
+            ns=uos-$end
+            last=$end
+            if [[ "$end" == server ]]; then last=203; fi
+            sudo ip netns add "$ns"
+            sudo ip link add "p-$end" netns uos-switch type veth peer name lan0 netns "$ns"
+            sudo ip -n uos-switch link set "p-$end" master sw
+            sudo ip -n uos-switch link set "p-$end" up
+            sudo ip -n "$ns" addr add "192.0.2.$last/24" dev lan0
+            sudo ip -n "$ns" link set lan0 up
+            sudo ip -n "$ns" link set lo up
+            test -z "$(sudo ip -n "$ns" route show default)"
+          done
+          printf '{}\n' > "$lab/daemon.json"
+          # Enter only the network namespace. ip netns exec remounts sysfs
+          # and hides the cgroup mount required by the Docker daemon.
+          sudo nsenter --net=/run/netns/uos-server -- test -e /sys/fs/cgroup/cgroup.controllers
+          bin="$RUNNER_TEMP/udp24/docker"
+          proxy="$bin/docker-proxy"
+          sudo nsenter --net=/run/netns/uos-server -- env PATH="$bin:$PATH" "$bin/dockerd" --userland-proxy=true --userland-proxy-path="$proxy" --config-file "$lab/daemon.json" \
+            --host "$sock" --exec-root /run/uos-lab --data-root "$lab/data" \
+            --pidfile "$lab/docker.pid" --log-level warn > "$lab/daemon.log" 2>&1 &
+          engine=$!
+          d() { sudo env DOCKER_CONFIG="$RUNNER_TEMP/udp24/config" DOCKER_HOST="$sock" "$bin/docker" "$@"; }
+          client() { local id=$1; shift; sudo ip netns exec "uos-$id" "$@"; }
+          compose() { d compose -p bridge-test -f lab.json "$@"; }
+          for try in {1..45}; do
+            if d info >/dev/null 2>&1; then break; fi
+            if ! sudo kill -0 "$engine" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if ! d info >/dev/null 2>&1; then
+            tail -n 12 "$lab/daemon.log"
+            exit 1
+          fi
+          test "$(d info --format '{{.DockerRootDir}}')" = "$lab/data"
+          test -z "$(sudo ip -n uos-server route show default)"
+          d version --format 'Engine {{.Server.Version}} {{.Server.GitCommit}} {{.Server.Arch}}'
+          test "$(d version --format '{{.Server.Version}}')" = 24.0.2
+          test "$(d compose version --short | sed 's/^v//')" = 2.20.1
+          d info --format 'Kernel {{.KernelVersion}} cgroups {{.CgroupVersion}}'
+          docker image save lab/upstream:local | d image load
+          d image load -i "$PWD/archive/unifi-os-server-amd64.tar.gz"
+          test "$(d image inspect "$IMAGE" -f '{{.Id}}')" = "$EXPECTED"
+          echo "Verified loaded image $EXPECTED"
+          server=unifi-os-server
+          exec_lab() { d exec "$server" "$@"; }
+          web() { client "$1" curl --noproxy '*' -kfSs --max-time 6 -o /dev/null https://192.0.2.203:11443/; }
+          udp() { local n=$1 mode=$2 result=$3; shift 3; client "$n" python3 client.py "$mode" "$result" "192.0.2.$n" 11443 "$@"; }
+          both() {
+            local a b
+            udp 151 broadcast "$@" > "$lab/a" & a=$!
+            udp 152 broadcast "$@" > "$lab/b" & b=$!
+            wait "$a"
+            wait "$b"
+            cmp "$lab/a" "$lab/b"
+            if [[ "$1" == reply ]]; then
+              test -s "$lab/a"
+              web 151
+              web 152
+            fi
+          }
+          window() { exec_lab uos-discovery-proxy "$@"; }
+          check_window() {
+            local result
+            result=$(window status)
+            echo "Window $result"
+            test "${result%% *}" = "$1"
+          }
+          check_config() {
+            d exec -i "$server" node24 - "$1" <<'JS'
+          const fs = require('node:fs');
+          const pid = require('node:child_process').execSync('systemctl show unifi-core -p MainPID --value').toString().trim();
+          const env = fs.readFileSync('/proc/'+pid+'/environ','utf8').split('\0');
+          const config = JSON.parse(env.find(x=>x.startsWith('NODE_CONFIG=')).slice(12));
+          const local = config.discovery.discoveryClientUrl === 'http://127.0.0.1:11012';
+          if (process.argv[2] === 'stock') {
+            if (local || config.ports?.https === 11443) process.exit(1);
+          } else if (!local || config.ports?.https !== Number(process.argv[2])) process.exit(1);
+          JS
+          }
+          unit=uos-discovery-forwarder
+          inspect_units() {
+            exec_lab systemctl show "$unit" uos-discovery-client uos-endpoint -p Id -p MainPID -p NeedDaemonReload -p FragmentPath -p DropInPaths
+            exec_lab stat -c '%n %y' /etc/systemd/system/uos-discovery-forwarder.service
+          }
+          restart_test() {
+            local pid new flag fragment start
+            fragment=$(exec_lab sha256sum /etc/systemd/system/uos-discovery-forwarder.service)
+            inspect_units
+            flag=$(exec_lab systemctl show "$unit" -p NeedDaemonReload --value)
+            echo "Reload requested before restart = $flag"
+            if [[ "$flag" == yes ]]; then
+              exec_lab systemctl daemon-reload
+              inspect_units
+            fi
+            pid=$(exec_lab systemctl show "$unit" -p MainPID --value)
+            test "$pid" -gt 0
+            window open
+            both reply
+            start=$SECONDS
+            exec_lab systemctl restart "$unit"
+            for count in {1..25}; do
+              new=$(exec_lab systemctl show "$unit" -p MainPID --value)
+              if [[ "$pid" != "$new" && "$new" != 0 ]] && exec_lab test ! -e /run/uos-discovery-proxy; then break; fi
+              sleep 0.2
+            done
+            test "$pid" != "$new"
+            test "$new" -gt 0
+            test "$((SECONDS-start))" -lt 30
+            test "$fragment" = "$(exec_lab sha256sum /etc/systemd/system/uos-discovery-forwarder.service)"
+            inspect_units
+            exec_lab test ! -e /run/uos-discovery-proxy
+            check_window closed
+            both quiet
+            exec_lab systemctl is-active --quiet "$unit"
+            window open
+            both reply
+            echo "Forwarder PID $pid -> $new. Restart closed the window and reopening worked."
+            echo "- Forwarder restart passed. Reload requested beforehand was $flag. The unit file checksum stayed the same." >> "$GITHUB_STEP_SUMMARY"
+          }
+          printf '### Isolated Synology profile on Docker 24.0.2 and Compose 2.20.1\n\n' >> "$GITHUB_STEP_SUMMARY"
+          previous=''
+          for phase in original upgrade recreate rollback; do
+            echo "::group::$phase"
+            python3 configure.py "$data" "$phase"
+            compose up -d --pull never --force-recreate
+            cid=$(d inspect -f '{{.Id}}' "$server")
+            test "$cid" != "$previous"
+            previous=$cid
+            started=$SECONDS
+            until exec_lab sh -ec '
+              systemctl is-system-running --quiet
+              for svc in unifi-core unifi uos-discovery-client uos-discovery-forwarder postgresql@14-main rabbitmq-server ulp-go; do
+                systemctl is-active --quiet "$svc"
+              done
+              curl -fsS --max-time 3 -o /dev/null http://127.0.0.1/api/ping
+            ' >/dev/null 2>&1 && web 151 2>/dev/null && [[ "$(d inspect -f '{{.State.Health.Status}}' "$server")" == healthy ]]; do
+              if (( SECONDS-started > 215 )) || [[ "$(d inspect -f '{{.State.Running}}' "$server")" != true ]]; then
+                d inspect -f '{{.State.Status}} exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}' "$server"
+                exec_lab systemctl show unifi-core unifi uos-discovery-client uos-discovery-forwarder postgresql@14-main rabbitmq-server ulp-go -p Id -p ActiveState -p SubState || true
+                exec_lab systemctl --failed --no-pager --no-legend | awk '{print $1,$2,$3,$4}' || true
+                exit 1
+              fi
+              sleep 3
+            done
+            elapsed=$((SECONDS-started))
+            web 152
+            echo "$phase healthy after ${elapsed}s"
+            test -z "$(sudo ip -n uos-server route show default)"
+            exec_lab sh -ec '
+              for svc in postgresql@14-main rabbitmq-server ulp-go; do
+                systemctl show "$svc" -p DropInPaths --value | grep -Fq "/$svc.service.d/override.conf"
+              done
+              test -z "$(systemctl show postgresql@14-main -p PIDFile --value)"
+              test "$(systemctl show rabbitmq-server -p Type --value)" = simple
+              test "$(systemctl show ulp-go -p Type --value)" = simple
+              test ! -e /run/uos-discovery-window
+              test ! -e /run/uos-discovery-proxy
+              test -s /data/uos_uuid
+              grep -Fxq "system_ip=192.0.2.203" /data/unifi/data/system.properties
+            '
+            identity=$(exec_lab sha256sum /data/uos_uuid /data/unifi-core/config/unifi-core.crt /usr/share/unifi-core/app/service.js)
+            if [[ "$phase" == original ]]; then saved=$identity; fi
+            test "$identity" = "$saved"
+            echo "All three Synology overrides, inform IP, console UUID, certificate and Core bundle verified."
+            test "$(d ps -aq | wc -l)" -eq 1
+            found=0
+            for pid in $(sudo ip netns pids uos-server); do
+              [[ "$(sudo readlink -f "/proc/$pid/exe" || true)" == "$proxy" ]] || continue
+              args=$(sudo cat "/proc/$pid/cmdline" | tr '\0' ' ')
+              if [[ "$args" == *"-proto udp"* && "$args" == *"-host-ip 0.0.0.0"* && "$args" == *"-host-port 10001 "* ]]; then
+                sudo cmp "$proxy" "/proc/$pid/exe"
+                test "$(sudo awk '/^PPid:/ {print $2}' "/proc/$pid/status")" = "$(sudo cat "$lab/docker.pid")"
+                found=$((found+1))
+              fi
+            done
+            test "$found" = 1
+            echo "Verified stock Docker 24.0.2 UDP proxy and one bridged UniFi container"
+            both quiet
+            case "$phase" in
+              original|rollback)
+                test "$(d inspect -f '{{.Config.Image}}' "$server")" = lab/upstream:local
+                exec_lab test ! -e /usr/local/sbin/uos-discovery-proxy
+                udp 151 directed quiet
+                ;;
+              upgrade)
+                test "$(d inspect -f '{{.Image}}' "$server")" = "$EXPECTED"
+                exec_lab systemctl is-active --quiet uos-endpoint
+                check_config 11443
+                check_window closed
+                exec_lab touch /run/uos-discovery-window
+                udp 151 directed reply > "$lab/direct"
+                udp 152 directed quiet
+                both quiet
+                exec_lab rm -f /run/uos-discovery-window
+                window open
+                check_window open
+                both reply
+                cmp "$lab/direct" "$lab/a"
+                both quiet --malformed
+                udp 152 directed quiet
+                window close
+                check_window closed
+                both quiet
+                restart_test
+                check_window open
+                ;;
+              recreate)
+                test "$(d inspect -f '{{.Image}}' "$server")" = "$EXPECTED"
+                if exec_lab systemctl is-active --quiet uos-endpoint; then exit 1; fi
+                check_window closed
+                window open
+                check_window open
+                both reply
+                udp 151 directed quiet
+                sleep 61
+                check_window closed
+                both quiet
+                window open
+                both reply
+                window close
+                both quiet
+                ;;
+            esac
+            exec_lab systemctl is-system-running --quiet
+            web 151
+            echo "- $phase passed. Ready in ${elapsed}s. One container, Synology service settings, identity, certificate, inform address, UDP and HTTPS checked." >> "$GITHUB_STEP_SUMMARY"
+            echo "::endgroup::"
+          done
+          compose down --timeout 60
+          test -z "$(d ps -aq)"
+          echo "PASS from stock to the delivered image, cold recreation and rollback with the same seven data mounts."
+      - name: Stop the isolated lab
+        if: always()
+        run: |
+          lab="$RUNNER_TEMP/uos-engine"
+          if [[ -S "$lab/docker.sock" ]]; then
+            sudo "$RUNNER_TEMP/udp24/docker/docker" -H "unix://$lab/docker.sock" rm -f unifi-os-server >/dev/null 2>&1 || true
+          fi
+          if [[ -s "$lab/docker.pid" ]]; then
+            pid=$(sudo cat "$lab/docker.pid")
+            if sudo ip netns pids uos-server | grep -Fxq "$pid"; then sudo kill -TERM "$pid" || true; fi
+          fi
+          for ns in uos-151 uos-152 uos-switch; do sudo ip netns del "$ns" || true; done
+          sudo ip netns del uos-server || true
