@@ -9,7 +9,7 @@ use warnings;
 use IO::Select;
 use Socket qw(AF_INET inet_pton);
 use Time::HiRes qw(time clock_gettime CLOCK_BOOTTIME);
-use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL O_RDONLY O_NOFOLLOW O_NONBLOCK);
 use IO::Socket::INET;
 
 $| = 1;
@@ -85,7 +85,8 @@ if ($local && length($cidrs)) {
 
 my $marker = '/run/uos-discovery-proxy';
 my $opt_in = $local && ($ENV{UOS_DISCOVERY_PROXY_WINDOW} // '') eq 'true';
-my $gateway = $opt_in ? bridge_gateway() : undef;
+# Even with proxy replies off, a shared gateway is never a direct client.
+my $gateway = ($opt_in || @networks) ? bridge_gateway() : undef;
 my $enabled = $opt_in && defined($gateway) && valid_endpoint() &&
     (!length($cidrs) || (@networks && !allowed($gateway)));
 
@@ -161,10 +162,21 @@ close_proxy() if $opt_in;
 warn "Proxy discovery unavailable, check bridge and management settings\n" if $opt_in && !$enabled;
 print "Forwarding discovery from udp $listen_port to $target_host:$target_port\n";
 
-sub window_open {
-    my $opened = (stat('/run/uos-discovery-window'))[9] // 0;
+sub strict_window {
+    my ($pending) = @_;
+    return unless defined $gateway;
+    sysopen my $fh, '/run/uos-discovery-window', O_RDONLY | O_NOFOLLOW | O_NONBLOCK or return;
+    my @st = stat($fh);
+    return unless @st && -f _;
     my $now = time;
-    return $opened <= $now && $now < $opened + 300;
+    return unless $st[9] <= $now && $now < $st[9] + 300;
+    # Keep the inode open until the reply so a replacement starts a new window.
+    if (defined $pending) {
+        my @prev = stat($pending);
+        return unless @prev && $prev[0] == $st[0] && $prev[1] == $st[1];
+    }
+    return unless (bridge_gateway() // '') eq $gateway;
+    return $fh;
 }
 
 # Parse type/length/value fields. Reject unknown layouts instead of sending
@@ -223,7 +235,7 @@ sub forward {
         if (defined $gateway && $source eq $gateway) {
             $proxy = proxy_window();
         } elsif (@networks && allowed($source)) {
-            $strict = window_open();
+            $strict = strict_window();
             # A client that probes the published IP first can get a reply
             # on port 10001 even if Docker remaps its later broadcast reply.
             $proxy = proxy_window(1) unless $strict;
@@ -241,7 +253,8 @@ sub forward {
         $select->add($socket);
         $pending{fileno($socket)} = {
             socket => $socket, peer => $sender, expected => $probes{$packet},
-            proxy => $proxy, direct => defined($proxy) && $source ne $gateway, expires => $now + 1
+            strict => $strict, proxy => $proxy,
+            direct => defined($proxy) && $source ne $gateway, expires => $now + 1
         };
         return;
     }
@@ -284,7 +297,7 @@ while (1) {
             my $active = proxy_window($request->{direct});
             next unless defined $active && $active == $request->{proxy};
         } else {
-            next unless window_open();
+            next unless strict_window($request->{strict});
         }
         my $reply = console_reply($packet, $request->{expected});
         next unless defined $reply;

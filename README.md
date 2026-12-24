@@ -109,12 +109,20 @@ environment:
 list of IPv4 client networks (prefixes 1–32, no spaces). Restrict UDP 10001
 to trusted networks at the host. The filter uses the source address seen
 inside Docker, which can be a proxy address shared by several clients.
-Avoid enabling replies if you cannot distinguish trusted clients.
+The five-minute window never treats the default gateway as a client,
+even when a trusted range includes it. It requires a single private IPv4
+default gateway on `eth0` at startup and checks the route again before
+forwarding each probe for a reply and before returning that reply. If
+startup routing is ambiguous, discovery stays one-way until the forwarder
+restarts with a valid route. Other proxies may still hide the original
+source. Avoid enabling replies if you cannot distinguish trusted clients.
 
 To add the console in the mobile app, open a five-minute window with
 `docker exec unifi-os-server touch /run/uos-discovery-window`. Close it
 early with `docker exec unifi-os-server rm -f /run/uos-discovery-window`.
-Continuous console replies can make the server appear as pending adoption.
+Removing the marker also cancels pending replies from that window, even if
+you reopen it immediately. Continuous replies can make the server appear
+as pending adoption.
 Device announcements continue to be forwarded at all times.
 
 The forwarder requires a local UOSSERVER reply containing an IPv4 field

@@ -37,7 +37,7 @@ class Discovery(unittest.TestCase):
         sock.settimeout(1)
         return sock
 
-    def start(self, cidrs="127.0.0.1/32", args=False, **settings):
+    def start(self, cidrs="127.0.0.1/32", args=False, gateway=None, **settings):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         base = Path(temp.name)
@@ -45,9 +45,12 @@ class Discovery(unittest.TestCase):
         self.proxy_window = base / "proxy-window"
         self.proxy_cli = base / "uos-discovery-proxy"
         self.routes = base / "route"
+        # The usual client is the gateway only for proxy tests.
+        if gateway is None:
+            gateway = "0100007F" if settings.get("UOS_DISCOVERY_PROXY_WINDOW") == "true" else "FE00007F"
         self.routes.write_text(
             "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n"
-            "eth0 00000000 0100007F 0003 0 0 0 00000000 0 0 0\n")
+            f"eth0 00000000 {gateway} 0003 0 0 0 00000000 0 0 0\n")
         self.client, self.core, listener = self.udp(), self.udp(), self.udp()
         self.client.settimeout(0.2)
         self.dest = listener.getsockname()
@@ -110,6 +113,54 @@ class Discovery(unittest.TestCase):
             self.exchange(query, header)
         os.utime(self.window, (time.time() - 301,) * 2)
         self.quiet()
+
+    def test_strict_never_allows_the_gateway(self):
+        for enabled in ("false", "true"):
+            with self.subTest(proxy=enabled):
+                self.start(cidrs="127.0.0.0/8", gateway="0100007F",
+                           UOS_DISCOVERY_PROXY_WINDOW=enabled)
+                self.window.touch()
+                self.quiet()
+                self.exchange(client=self.udp("127.0.0.2"))
+                self.proxy("open", fails=True)
+
+    def test_strict_requires_the_original_gateway(self):
+        self.start()
+        self.window.touch()
+        self.exchange()
+        original = self.routes.read_text()
+        for invalid in ("", original.replace("eth0", "eth1"),
+                        original.replace("0003", "0001"),
+                        original.replace("FE00007F", "0100007F"),
+                        original.replace("FE00007F", "0200007F"),
+                        original + original.splitlines(keepends=True)[1]):
+            with self.subTest(route=invalid):
+                peer = self.forward(b"\x01\0\0\0")
+                self.routes.write_text(invalid)
+                self.core.sendto(packet(b"\x01\0"), peer)
+                with self.assertRaises(socket.timeout):
+                    self.client.recv(4096)
+                self.quiet()
+                self.routes.write_text(original)
+        self.exchange()
+
+    def test_strict_no_gateway_on_startup(self):
+        self.start(gateway="invalid")
+        self.window.touch()
+        self.quiet()
+        self.routes.write_text(self.routes.read_text().replace("invalid", "FE00007F"))
+        self.quiet()
+
+    def test_strict_reopen_discards_pending_reply(self):
+        self.start()
+        self.window.touch()
+        peer = self.forward(b"\x01\0\0\0")
+        self.window.unlink()
+        self.window.touch()
+        self.core.sendto(packet(b"\x01\0"), peer)
+        with self.assertRaises(socket.timeout):
+            self.client.recv(4096)
+        self.exchange()
 
     def test_proxy_and_direct_windows_are_independent(self):
         self.start(cidrs="127.0.0.2/32", UOS_DISCOVERY_PROXY_WINDOW="true")
