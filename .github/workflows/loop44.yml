@@ -299,13 +299,13 @@ jobs:
           s["volumes"] = ["/sys/fs/cgroup:/sys/fs/cgroup:rw"] + [f"{k}:{v}" for k,v in mounts.items()]
           s["ports"] = [f"{host}:11443:443/tcp", "8080:8080/tcp", "6789:6789/tcp",
                         "3478:3478/udp", "5514:5514/udp", "10001:10002/udp"]
-          assert phase in ("strict","control","shared","plain","reverted")
+          assert phase in ("factory","strict","control","shared","plain","reverted")
           networks = "192.0.2.151/32" + (",172.16.0.0/12" if phase == "strict" else "")
           # Test the documented minimum on plain, with no extra CIDR,
           # management port override, cloud adapter or special host mapping.
           env=s["environment"]
           assert "UOS_DISCOVERY_LOOPBACK" not in env
-          if phase != "reverted":
+          if phase not in ("factory","reverted"):
               env["UOS_MANAGEMENT_IP"]=host
           if phase in ("shared", "control", "plain"):
               env["UOS_DISCOVERY_PROXY_WINDOW"]="true"
@@ -432,7 +432,42 @@ jobs:
           }
           JS
           }
-          for phase in strict control shared plain reverted; do
+          # A vendor launch may legitimately be idle. Compare the exact same
+          # incoming device announcement on fresh boot and after rollback.
+          check_announcement() {
+            local pid monitor
+            pid=$(d inspect -f '{{.State.Pid}}' "$server")
+            timeout -k 2 12 nsenter -t "$pid" -n tcpdump -i lo -p -lnn -q -c 1 -s 100 \
+              'udp and dst host 127.255.255.255 and dst port 10001 and udp[4:2] = 41' >announcement.log 2>capture.log &
+            monitor=$!
+            for try in {1..30}; do
+              grep -q 'listening on lo' capture.log && break
+              sleep .1
+            done
+            grep -q 'listening on lo' capture.log
+            client 151 python3 - <<'PY'
+          import socket, struct
+          def tlv(tag, value):
+              return struct.pack("!BH", tag, len(value)) + value
+          data=tlv(1,bytes.fromhex('020000000001'))+tlv(11,b'lab')+tlv(20,b'test-switch')
+          frame=struct.pack("!BBH",1,0,len(data))+data
+          assert len(frame)==33
+          with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+              s.bind(('192.0.2.151',0))
+              s.settimeout(1.4)
+              s.sendto(frame,('192.0.2.203',10001))
+              try:
+                  s.recv(4096)
+              except socket.timeout:
+                  pass
+              else:
+                  raise AssertionError("Unexpected reply to a device announcement")
+          PY
+            wait "$monitor"
+            grep -Fq '127.255.255.255.10001: UDP, length 33' announcement.log
+            echo "DEVICE $phase announcement reached local discovery, no LAN reply"
+          }
+          for phase in factory strict control shared plain reverted; do
             python3 configure.py "$phase"
             compose up -d --pull never --force-recreate
             test "$(d ps -aq | wc -l)" = 1
@@ -463,7 +498,7 @@ jobs:
             exec_lab test ! -e /run/uos-discovery-window
             exec_lab test ! -e /run/uos-discovery-proxy
             exec_lab sh -ec 'test -z "${UOS_DISCOVERY_LOOPBACK+x}"'
-            if [[ $phase == strict || $phase == reverted ]]; then
+            if [[ $phase == factory || $phase == strict || $phase == reverted ]]; then
               exec_lab sh -ec 'test -z "${UOS_DISCOVERY_PROXY_WINDOW+x}"'
             else
               exec_lab sh -ec 'test "$UOS_DISCOVERY_PROXY_WINDOW" = true'
@@ -479,7 +514,7 @@ jobs:
               check_core local
               echo "SCOPE automatic handling active in $phase without a secondary flag"
             else
-              [[ $phase == strict || $phase == control || $phase == reverted ]]
+              [[ $phase == factory || $phase == strict || $phase == control || $phase == reverted ]]
               exec_lab test ! -e /run/systemd/system/unifi-core.service.d/99-uos-lan-report.conf
               check_core stock
               echo "SCOPE original launch verified in $phase"
@@ -512,20 +547,27 @@ jobs:
               probe 151 plainClosed 43400 broadcast/quiet | sed '/^MOBILE_DATA /d'
               window open
               sleep 20
-              probe 151 plainFirst 43401 broadcast/published | sed '/^MOBILE_DATA /d'
-              probe 152 plainSecond 43402 broadcast/published | sed '/^MOBILE_DATA /d'
+              {
+                probe 151 plainFirst 43401 broadcast/published
+                probe 152 plainSecond 43402 broadcast/published
+              } >plain.log
+              sed '/^MOBILE_DATA /d' plain.log
+              test "$(grep -c '^MOBILE_DATA .* 10001 ' plain.log)" -eq 4
+              test "$(grep -c 'pinned HTTPS ' plain.log)" -eq 2
+              if grep -q '^MISSING ' plain.log; then exit 1; fi
+              check_announcement
               window status | grep -F '(4/32 probes used)'
               echo 'SCOPE minimal shared configuration, original host mappings, four client replies'
               exec_lab test -f /run/uos-discovery-proxy
               # Leave the window open, then recreate without discovery options.
-            elif [[ $phase == reverted ]]; then
+            elif [[ $phase == reverted || $phase == factory ]]; then
               exec_lab test ! -e /run/systemd/system/uos-discovery-client.service.d/90-uos-discovery-loop.conf
-              if window open; then echo 'unexpected shared access after removing the option'; exit 1; fi
-              probe 151 revertedClosed 43403 direct/quiet broadcast/quiet | sed '/^MOBILE_DATA /d'
-              pid=$(d inspect -f '{{.State.Pid}}' "$server")
-              timeout -k 3 22 nsenter -t "$pid" -n tcpdump -i eth0 -p -nn -q -c 1 -s 48 'udp and dst host 255.255.255.255 and dst port 10001 and udp[4:2] = 12' >reverted.log
-              grep -Fq '255.255.255.255.10001:' reverted.log
-              echo 'SCOPE vendor launch and broadcasts restored on recreation without the flag'
+              if window open; then echo 'unexpected shared access with default settings'; exit 1; fi
+              port=43403
+              if [[ $phase == factory ]]; then port=43405; fi
+              probe 151 "$phase-closed" "$port" direct/quiet broadcast/quiet | sed '/^MOBILE_DATA /d'
+              check_announcement
+              echo "SCOPE $phase vendor launch, shared access off"
             else
               window open --direct
               sleep 20
@@ -784,9 +826,13 @@ jobs:
           grep -q '^PASS plain ' serial.log
           grep -q '^PASS reverted ' serial.log
           test "$(grep -c '^CORE local client true stock alias false published HTTPS override false' serial.log)" -eq 2
-          test "$(grep -c '^CORE local client false stock alias true published HTTPS override false' serial.log)" -eq 3
+          test "$(grep -c '^CORE local client false stock alias true published HTTPS override false' serial.log)" -eq 4
           grep -q '^SCOPE minimal shared configuration' serial.log
-          grep -q '^SCOPE vendor launch and broadcasts restored' serial.log
+          grep -q '^SCOPE reverted vendor launch' serial.log
+          grep -q '^PASS factory ' serial.log
+          for phase in factory plain reverted; do
+            grep -q "^DEVICE $phase announcement reached local discovery, no LAN reply" serial.log
+          done
           sed -n 's/^MOBILE_DATA //p' serial.log > sessions.txt
           echo "Trace contains $(wc -l < sessions.txt) individual VM probes"
           grep '^MISSING ' serial.log >missing.log || true
@@ -801,7 +847,7 @@ jobs:
             echo "### Gemini Lake guest, Docker 24.0.2 and Compose 2.20.1"
             echo "Image built from $REVISION. No external NIC. Test clients on an internal switch."
             echo '~~~'
-            grep -E '^(Kernel |Driver |Engine |No AVX|Boot |Ready |Pinned |PASS |QUOTA |CORE |CONTROL |REFLECTION |RECOVERY |SCOPE |PATH )' serial.log
+            grep -E '^(Kernel |Driver |Engine |No AVX|Boot |Ready |Pinned |PASS |DEVICE |QUOTA |CORE |CONTROL |REFLECTION |RECOVERY |SCOPE |PATH )' serial.log
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Identify the synthetic guest trace
