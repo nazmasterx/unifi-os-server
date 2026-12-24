@@ -3,10 +3,11 @@ on:
   push:
     branches: [ci/verify-bridge-248]
     paths: [.github/workflows/mobile44.yml]
-permissions: {}
+permissions:
+  actions: read
 jobs:
   vm:
-    name: Gemini Lake guest and Android API 35
+    name: Gemini Lake archive and Android app UID
     runs-on: ubuntu-24.04
     timeout-minutes: 32
     env:
@@ -29,7 +30,23 @@ jobs:
           echo 'b31a20d7c7d630640c1bf855a4873365afe20e1dea3c7060e8b2982ec744ae58  out/guest.config' | sha256sum -c -
           sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-system-x86
-      - name: Build the pinned discovery branch and verify Docker 24.0.2 and Compose 2.20.1
+      - name: Verify the exact AMD64 archive from run 51574553981
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          curl -fsSL --proto '=https' --retry 3 --max-time 240 -o release.zip \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/17764455002/zip"
+          echo '32e9b2e6f4acdccbeb938379da85847cf9976ab61b2470b2892c47c163c5e1d3  release.zip' | sha256sum -c -
+          unzip -q release.zip -d archive
+          cd archive
+          echo 'd5dc1267980513f5c552f96205815ea4ac46cccbd4f7a0bbec0aee2a715a9cf5  unifi-os-server-amd64.tar.gz' | sha256sum -c -
+          test "$(tail -1 BUILD.txt)" = "unifi-os-server:6.0.24-discovery-edb3623f"
+          test "$(head -1 BUILD.txt)" = "$REVISION"
+          cat BUILD.txt
+      - name: Verify the pinned Compose template, Docker 24.0.2 and Compose 2.20.1
         run: |
           set -euo pipefail
           test "$(uname -m)" = "$CPU"
@@ -38,8 +55,6 @@ jobs:
           git -C candidate checkout -q --detach FETCH_HEAD
           test "$(git -C candidate rev-parse HEAD)" = "$REVISION"
           grep -F 'APP_VERSION="6.0.24"' candidate/Dockerfile
-          docker build --network=none --pull --platform "linux/$ARCH" -t lab/candidate:local candidate
-          test "$(docker image inspect lab/candidate:local -f '{{.Architecture}}')" = "$ARCH"
           # 24.0.2 predates the .sha256 sidecars. Compare each executable with
           # the Docker Official Image, which is only unpacked and never run.
           lab="$RUNNER_TEMP/udp24"
@@ -238,7 +253,7 @@ jobs:
                           if expectation != "quiet":
                               raise AssertionError((name,leg,q,"no reply"))
                           ports.append(0)
-                          print("MOBILE_DATA",name,q,0,"-")
+                          print("MOBILE_DATA",name+"-p"+str(port),q,0,"-")
                           continue
                       assert expectation != "quiet" and peer[0] == HOST, (name,leg,q,peer)
                       assert peer[1] >= 1024 and (peer[1] == 10001) == (expectation == "published"), (name,leg,q,peer)
@@ -247,7 +262,7 @@ jobs:
                           identity.write_bytes(mac)
                       assert identity.read_bytes() == mac
                       ports.append(peer[1])
-                      print("MOBILE_DATA",name,q,peer[1],data.hex())
+                      print("MOBILE_DATA",name+"-p"+str(port),q,peer[1],data.hex())
                   sock.settimeout(.15)
                   try:
                       extra, peer = sock.recvfrom(65535)
@@ -277,6 +292,7 @@ jobs:
           s["environment"].update(TZ="Europe/London", HARDWARE_PLATFORM="synology", UOS_SYSTEM_IP=host)
           mounts = {"persistent":"/persistent", "var-log":"/var/log", "data":"/data",
                     "srv":"/srv", "etc-rabbitmq-ssl":"/etc/rabbitmq/ssl"}
+          mounts.update({"var-lib-unifi":"/var/lib/unifi", "var-lib-mongodb":"/var/lib/mongodb"})
           s["volumes"] = ["/sys/fs/cgroup:/sys/fs/cgroup:rw"] + [f"{k}:{v}" for k,v in mounts.items()]
           s["ports"] = [f"{host}:11443:443/tcp", "8080:8080/tcp", "6789:6789/tcp",
                         "3478:3478/udp", "5514:5514/udp", "10001:10002/udp"]
@@ -344,7 +360,7 @@ jobs:
             --pidfile "$lab/docker.pid" --log-level warn > "$lab/daemon.log" 2>&1 &
           engine=$!
           client() { local id=$1; shift; ip netns exec "uos-$id" "$@"; }
-          compose() { d compose --ansi never -p unifi-os-server -f lab.json "$@"; }
+          compose() { d compose --ansi never -p unifi-os-server -f lab.json "$@" >compose.log 2>&1 || { tail -25 compose.log; return 1; }; }
           for try in {1..45}; do
             if d info >/dev/null 2>&1; then break; fi
             if ! kill -0 "$engine" 2>/dev/null; then break; fi
@@ -368,7 +384,10 @@ jobs:
           phase=load
           d image load -q -i /lab/images.tar
           server=unifi-os-server
+          d image tag unifi-os-server:6.0.24-discovery-edb3623f lab/candidate:local
           expected=$(d image inspect lab/candidate:local -f '{{.Id}}')
+          echo "Loaded AMD64 archive $expected"
+          test "$expected" = sha256:1a4d86021b2cbc0e4d42c2bd41a4e43a88a6a64ed7ac82f4c245782c4540d08d
           exec_lab() { d exec "$server" "$@"; }
           probe() { local id=$1; shift; client "$id" python3 mobile-client.py "$id" "$@"; }
           window() { exec_lab uos-discovery-proxy "$@"; }
@@ -380,7 +399,8 @@ jobs:
             test "$(d inspect -f '{{.HostConfig.Privileged}}' "$server")" = false
             gw=$(d inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' "$server")
             python3 -c 'import ipaddress as i,sys; assert i.ip_address(sys.argv[1]) in i.ip_network("172.16.0.0/12")' "$gw"
-            echo "Boot $phase gateway $gw"
+            test "$(d inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Destination}}{{end}}{{end}}' "$server" | grep -c '^/')" = 7
+            echo "Boot $phase gateway $gw, seven persistent mounts"
             started=$SECONDS
             until exec_lab sh -ec '
               systemctl is-system-running --quiet
@@ -413,6 +433,12 @@ jobs:
               exec_lab rm -f /run/uos-discovery-window
               probe 151 strictClosed 42101 direct/quiet
             else
+              window open
+              probe 151 proxyDirectFirst 42300 direct/quiet broadcast/translated
+              probe 151 proxyBroadcastFirst 42301 broadcast/published direct/published
+              probe 151 proxyFreshSocket 42302 broadcast/published
+              window close
+              sleep 1.1
               window open --direct
               probe 151 broadcastAllowed 42200 broadcast/published
               probe 152 broadcastExcluded 42200 broadcast/published
@@ -423,6 +449,8 @@ jobs:
               # Same device, different local port immediately after a directed flow.
               probe 151 separateDirect 42203 direct/published
               probe 151 freshBroadcast 42204 broadcast/published
+              probe 151 fixedDirectFirst 10001 direct/published broadcast/translated
+              probe 152 fixedBroadcastFirst 10001 broadcast/published direct/published
               window status | grep -F 'with trusted direct replies'
               window close
               probe 151 sharedClosed 42202 broadcast/quiet direct/quiet
@@ -460,7 +488,7 @@ jobs:
             bash /lab/guest-tests.sh
             rc=$?
           fi
-          echo "UOS_GUEST_RESULT=$rc"
+          printf '\nUOS_GUEST_RESULT=%s\n' "$rc"
           sync
           systemctl --force --force poweroff
           RUN
@@ -479,7 +507,7 @@ jobs:
           TTYPath=/dev/ttyS0
           SERVICE
           sudo ln -s ../uos-lab.service "$guest/etc/systemd/system/multi-user.target.wants/uos-lab.service"
-          docker image save lab/candidate:local | sudo tee "$guest/lab/images.tar" >/dev/null
+          sudo install -m 644 archive/unifi-os-server-amd64.tar.gz "$guest/lab/images.tar"
           # Build directly into a sparse file. No host partitions or network interfaces.
           truncate -s 20G lab.raw
           sudo mkfs.ext4 -q -F -O ^orphan_file,^metadata_csum_seed,^metadata_csum,^64bit -d "$guest" lab.raw
@@ -518,12 +546,13 @@ jobs:
           grep -q '^PASS strict ' serial.log
           grep -q '^PASS shared ' serial.log
           sed -n 's/^MOBILE_DATA //p' serial.log > sessions.txt
-          test "$(wc -l < sessions.txt)" = 50
-          test "$(cut -d' ' -f1 sessions.txt | sort -u | wc -l)" = 15
+          echo "Trace contains $(wc -l < sessions.txt) individual VM probes"
+          test "$(wc -l < sessions.txt)" = 68
+          test "$(cut -d' ' -f1 sessions.txt | sort -u | wc -l)" = 20
           # Reclaim this job's disposable guest before loading the SDK.
           sudo rm -f lab.raw
           sudo rm -rf "$PWD/rootfs"
-          docker image rm lab/candidate:local docker:24.0.2-dind
+          docker image rm docker:24.0.2-dind
           {
             echo "### Gemini Lake guest, Docker 24.0.2 and Compose 2.20.1"
             echo "Image built from $REVISION. No external NIC. Test clients on an internal switch."
@@ -531,6 +560,13 @@ jobs:
             grep -E '^(Kernel |Driver |Engine |No AVX|Boot |Ready |Pinned |PASS |PATH )' serial.log
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Identify the synthetic guest trace
+        run: sha256sum sessions.txt
+      - name: Save only the synthetic probe trace for repeat client checks
+        uses: actions/cache/save@v4
+        with:
+          path: sessions.txt
+          key: discovery-ports-${{ github.run_id }}
       - name: Replay the VM datagrams on a desktop JVM
         run: |
           set -euo pipefail
@@ -561,11 +597,12 @@ jobs:
               private static final byte[] MODEL = "UOSSERVER".getBytes(StandardCharsets.US_ASCII);
               private static final byte[] V1 = {1, 0, 0, 0};
               private static final byte[] V2 = {2, 8, 0, 0};
-              private final InetAddress loopback;
+              private final InetAddress loopback, handset;
               private final Map<Integer, DatagramSocket> senders = new HashMap<Integer, DatagramSocket>();
               private byte[] identity;
 
               private MobileProbe() throws Exception {
+                  handset = InetAddress.getByAddress(new byte[] {127, 0, 0, 2});
                   loopback = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
               }
 
@@ -671,12 +708,15 @@ jobs:
                       throw timeout;
                   }
                   check(payload != null, "unexpected delivery on quiet or filtered probe");
-                  check(loopback.equals(packet.getAddress()) && packet.getPort() == source, "wrong UDP peer");
+                  InetAddress peer = socket.getLocalAddress().equals(handset) ? loopback : handset;
+                  check(peer.equals(packet.getAddress()) && packet.getPort() == source, "wrong UDP peer");
                   check(Arrays.equals(payload, Arrays.copyOf(buffer, packet.getLength())), "payload changed");
                   return packet;
               }
 
               private void session(String name, List<Sample> probes) throws Exception {
+                  int local = Integer.parseInt(name.substring(name.lastIndexOf("-p") + 2));
+                  check(local >= 1024 && local <= 65535, "invalid client port");
                   int original = 0, alternate = 0, quiet = 0;
                   bindSender(PORT);
                   for (Sample p : probes) {
@@ -693,7 +733,7 @@ jobs:
                   Set<ByteBuffer> filtered = new HashSet<ByteBuffer>();
                   Set<ByteBuffer> pinned = new HashSet<ByteBuffer>();
                   for (boolean pin : new boolean[] {false, true}) {
-                      try (DatagramSocket client = new DatagramSocket(0, loopback)) {
+                      try (DatagramSocket client = new DatagramSocket(local, handset)) {
                           if (pin) client.connect(loopback, PORT);
                           for (Sample p : probes) {
                               client.send(new DatagramPacket(p.query, p.query.length, loopback, PORT));
@@ -701,7 +741,7 @@ jobs:
                               // Always send captured replies, even on the connected pass.
                               if (p.reply != null) {
                                   senders.get(p.source).send(new DatagramPacket(
-                                      p.reply, p.reply.length, loopback, client.getLocalPort()));
+                                      p.reply, p.reply.length, handset, client.getLocalPort()));
                               }
                               boolean drop = pin && p.source != PORT;
                               DatagramPacket packet = receive(client, p.source, drop ? null : p.reply);
@@ -749,7 +789,7 @@ jobs:
           mkdir classes
           javac --release 8 -d classes MobileProbe.java
           java -cp classes MobileProbe sessions.txt | tee java-result.txt
-          grep -x 'MOBILE PASS sessions=15' java-result.txt
+          grep -x 'MOBILE PASS sessions=20' java-result.txt
       - name: Compare Android UDP sockets with the JVM on the same trace
         run: |
           #!/usr/bin/env bash
@@ -757,8 +797,13 @@ jobs:
           sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK required}}
           image='system-images;android-35;google_apis;x86_64'
           tools="$sdk/cmdline-tools/latest/bin"
+          stat -c 'KVM mode %a group %g' /dev/kvm
           kvm=$(stat -c %g /dev/kvm)
-          [[ -c /dev/kvm && -n $kvm && $kvm != 0 && -s "$sdk/licenses/android-sdk-license" ]]
+          [[ -c /dev/kvm && -n $kvm && -s "$sdk/licenses/android-sdk-license" ]]
+          if [[ $kvm == 0 ]]; then
+              test -w /dev/kvm
+              kvm=$(id -g)
+          fi
           # Install only missing packages under the runner's existing licences. Never accept prompts.
           packages=()
           [[ -x "$sdk/emulator/emulator" ]] || packages+=(emulator)
@@ -782,9 +827,77 @@ jobs:
           export ANDROID_AVD_HOME="$work/avd"
           mkdir "$ANDROID_AVD_HOME"
           printf 'no\n' | "$tools/avdmanager" create avd --name lab --package "$image" --device pixel_6
-          javac --release 8 -d "$work" MobileProbe.java
-          "$sdk/build-tools/35.0.0/d8" --min-api 35 --lib "$sdk/platforms/android-35/android.jar" \
-              --output "$work/probe.jar" "$work"/MobileProbe*.class
+          echo "AVD created"
+          # This test-only APK, its trace, the signing key and all emulator data die with $work.
+          build="$sdk/build-tools/35.0.0"
+          platform="$sdk/platforms/android-35/android.jar"
+          mkdir "$work/assets" "$work/classes"
+          cp sessions.txt "$work/assets/"
+          { echo 'package lab.uos.mobile;'; cat MobileProbe.java; } >"$work/MobileProbe.java"
+          cat >"$work/AndroidManifest.xml" <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="lab.uos.mobile">
+              <uses-sdk android:minSdkVersion="35" android:targetSdkVersion="35"/>
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:debuggable="true" android:testOnly="true" android:allowBackup="false">
+                  <activity android:name=".ProbeActivity" android:exported="true"/>
+              </application>
+          </manifest>
+          XML
+          cat >"$work/ProbeActivity.java" <<'JAVA'
+          package lab.uos.mobile;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import java.io.*;
+
+          public final class ProbeActivity extends Activity {
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  new Thread(new Runnable() { public void run() { probe(); } }).start();
+              }
+
+              private void probe() {
+                  File pending = new File(getFilesDir(), "pending");
+                  File trace = new File(getFilesDir(), "sessions.txt");
+                  try (PrintStream report = new PrintStream(pending, "UTF-8")) {
+                      PrintStream saved = System.out;
+                      try {
+                          System.setOut(report);
+                          try (InputStream in = getAssets().open("sessions.txt");
+                               OutputStream out = new FileOutputStream(trace)) {
+                              byte[] block = new byte[8192];
+                              int n;
+                              while ((n = in.read(block)) != -1) out.write(block, 0, n);
+                          }
+                          if (android.os.Process.myUid() < 10000) throw new IllegalStateException();
+                          MobileProbe.main(new String[] {trace.getPath()});
+                      } catch (Throwable failure) {
+                          report.println("ERROR " + failure.getClass().getSimpleName());
+                      } finally {
+                          System.setOut(saved);
+                      }
+                  } catch (IOException unavailable) {
+                      return; // The runner has a bounded wait for a complete report.
+                  }
+                  pending.renameTo(new File(getFilesDir(), "result.txt"));
+              }
+          }
+          JAVA
+          javac --release 8 -classpath "$platform" -d "$work/classes" "$work"/{MobileProbe,ProbeActivity}.java
+          "$build/d8" --min-api 35 --lib "$platform" --output "$work" "$work"/classes/lab/uos/mobile/*.class
+          "$build/aapt2" link -I "$platform" --manifest "$work/AndroidManifest.xml" \
+              -A "$work/assets" -o "$work/unsigned.apk"
+          (cd "$work" && zip -q -0 unsigned.apk classes.dex)
+          "$build/zipalign" 4 "$work/unsigned.apk" "$work/aligned.apk"
+          LAB_PASS=$(head -c 24 /dev/urandom | base64)
+          export LAB_PASS
+          keytool -genkeypair -alias lab -keyalg RSA -keysize 2048 -validity 1 -dname 'CN=Local test' \
+              -keystore "$work/test.p12" -storetype PKCS12 -storepass:env LAB_PASS >/dev/null 2>&1
+          "$build/apksigner" sign --ks "$work/test.p12" --ks-pass env:LAB_PASS \
+              --out "$work/probe.apk" "$work/aligned.apk"
+          unset LAB_PASS
+          rm -f "$work/test.p12"
+          "$build/apksigner" verify "$work/probe.apk"
+          echo "Lab APK verified"
           # Neither the emulator nor adb has an uplink. Only these child processes get KVM access.
           sudo ip netns add "$ns"
           sudo ip -n "$ns" link set lo up
@@ -808,9 +921,21 @@ jobs:
           abi=$(device shell getprop ro.product.cpu.abi | tr -d '\r')
           echo "Android API=$api ABI=$abi"
           [[ $api == 35 && $abi == x86_64 ]]
-          device push "$HOME/probe.jar" sessions.txt /data/local/tmp/ >/dev/null
-          device shell 'chmod 0444 /data/local/tmp/probe.jar && CLASSPATH=/data/local/tmp/probe.jar app_process /system/bin MobileProbe /data/local/tmp/sessions.txt' \
-              | tr -d '\r' >"$HOME/android-result.txt"
+          device install -t "$HOME/probe.apk" >/dev/null
+          uid=$(device shell run-as lab.uos.mobile id -u | tr -d '\r')
+          [[ $uid =~ ^[0-9]+$ && $uid -ge 10000 && $uid -lt 20000 ]]
+          echo "Android lab test app UID=$uid"
+          device shell am start -W -n lab.uos.mobile/.ProbeActivity >/dev/null
+          for attempt in {1..90}; do
+              if device shell run-as lab.uos.mobile cat files/result.txt 2>/dev/null \
+                  | tr -d '\r' >"$HOME/android-result.txt"; then
+                  grep -q '^MOBILE PASS sessions=' "$HOME/android-result.txt" && break
+                  grep -E '^ERROR [A-Za-z0-9_]+$' "$HOME/android-result.txt" >&2 || true
+                  exit 1
+              fi
+              sleep 1
+          done
+          grep -q '^MOBILE PASS sessions=' "$HOME/android-result.txt" || { echo 'Android app timed out' >&2; exit 1; }
           ANDROID
           grep '^MOBILE ' java-result.txt >"$work/reference"
           grep '^MOBILE ' "$work/android-result.txt" >"$work/actual"
@@ -818,9 +943,9 @@ jobs:
           diff -u "$work/reference" "$work/actual"
           cat "$work/actual"
           {
-              echo '### Android API 35 x86_64 loopback replay'
-              echo 'A Java probe compared UDP sockets using the VM source ports and payloads. No UniFi mobile app, account or real device was used.'
-              echo '~~~'
-              cat "$work/actual"
-              echo '~~~'
+            echo '### Android API 35, test app socket replay'
+            echo 'Only isolated loopback traffic with the observed ports and response payloads. No official UniFi client or account was used.'
+            echo '~~~'
+            cat "$work/actual"
+            echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
