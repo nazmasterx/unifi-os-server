@@ -518,14 +518,18 @@ jobs:
           loops=[]
           multicast=[]
           restored=[]
+          after_multicast=[]
           start,end,closed=(float(Path(f).read_text()) for f in ("started","ended","closed"))
           for row in Path('udp.log').read_text().splitlines():
               cols=row.split()
               if len(cols)<10 or cols[1] not in ('lo','eth0') or cols[3]!='IP' or cols[7]!='UDP,':
                   continue
               t,d,src,dst,size=float(cols[0]),cols[2],cols[4],cols[6].rstrip(':'),int(cols[-1])
-              if t>=closed and cols[1]=='eth0' and d=='Out' and dst=='255.255.255.255.10001' and size==4:
-                  restored.append(src)
+              if t>=closed and cols[1]=='eth0' and d=='Out' and size==4 and src.startswith(container):
+                  if dst=='255.255.255.255.10001':
+                      restored.append(src)
+                  if dst=='233.89.188.1.10001':
+                      after_multicast.append(src)
               if start<=t<=end:
                   if cols[1]=='lo':
                       if dst=='127.255.255.255.10001' and src.startswith(container) and size==4:
@@ -555,7 +559,9 @@ jobs:
           assert len(outputs)==32 and len(inputs)==36
           assert not local and not returned
           assert loops and Counter(loops)==Counter(multicast)
-          assert set(restored) & set(multicast)
+          # UniFi creates a new UDP socket per scan. Compare the two sends
+          # within each scan instead of equating the ports across scans.
+          assert restored and Counter(restored)==Counter(after_multicast)
           assert Counter(src for _,src in inputs[:32])==Counter(dst for _,dst in outputs)
           assert outputs[-1][0] < inputs[32][0], 'a later probe got a slot ahead of an earlier one'
           print('QUOTA first 32 requests answered, remaining probes received no reply')
@@ -568,6 +574,7 @@ jobs:
           for i in (30,31,32,33):
               print('QUOTA attempt',i,'from',inputs[i-1][1],'reply',i<=32)
           PY
+              test "$(exec_lab systemctl show uos-discovery-client -p MainPID --value)" = "$main"
               if python3 pressure-check.py; then echo 'QUOTA validated'; else tail -160 udp.log; exit 1; fi
               window open --direct
               probe 151 recovered 43119 direct/published | sed '/^MOBILE_DATA /d; s/^PATH /RECOVERY /'
