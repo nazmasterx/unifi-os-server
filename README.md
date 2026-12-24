@@ -180,12 +180,24 @@ If both paths are needed on a trusted LAN, configure
 docker exec unifi-os-server uos-discovery-proxy open --direct
 ```
 
-This lets an allowed client receive a direct reply before a subsequent
-broadcast. It cannot force the source port of the broadcast reply.
-**All clients behind the Docker proxy still share broadcast access.**
-The CIDRs apply only when the original source is visible. Both paths share
-the 60-second deadline and probe budget. Close before changing modes.
-This command leaves any separate five-minute window untouched.
+Both paths share the 60-second deadline and probe budget. Close before
+changing modes. This command leaves any separate five-minute window
+untouched.
+
+**Every client behind the proxy can discover the console during either
+proxy window.** The CIDRs apply only when the original source is visible.
+Probe order matters when a client keeps the same UDP socket open.
+
+| First probe | What the lab observed on Docker 24.0.2 |
+| --- | --- |
+| Directed to the published IP | Only the allowed address received a direct reply. Its reply came from UDP 10001. Later broadcast replies to both clients came from translated ports. |
+| Broadcast | Both clients received replies from UDP 10001. Subsequent directed probes could also reach the proxy, including probes from the excluded address. |
+
+The direct option helps clients that query the published IP first. It
+cannot enforce the LAN source port or distinguish clients behind the
+gateway. For per-client limits, leave the proxy window disabled and use
+only the CIDR window with source addresses that Docker preserves. Keep
+the shared gateway out of the trusted ranges.
 
 #### Experimental Site Manager support
 
