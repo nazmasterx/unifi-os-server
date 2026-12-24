@@ -1,4 +1,4 @@
-name: Check UniFi broadcast reflection on 4.4.302+ and Android
+name: Check automatic shared discovery on 4.4.302+ and Android
 on:
   push:
     branches: [ci/verify-bridge-248]
@@ -14,7 +14,7 @@ jobs:
       FLAVOUR: geminilake
       CPU: x86_64
       ARCH: amd64
-      REVISION: 8d2dd5f2fd489e491fb2b2f04fd6e17591c78a84
+      REVISION: c42c9b8745858ede2dc5c682fbe4c41905ac0193
     steps:
       # Reuse only the verified boot image from kernel44-lab.yml on this branch.
       - name: Restore the exact guest kernel from the paired lab
@@ -30,7 +30,7 @@ jobs:
           echo 'b31a20d7c7d630640c1bf855a4873365afe20e1dea3c7060e8b2982ec744ae58  out/guest.config' | sha256sum -c -
           sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-system-x86
-      - name: Verify the exact AMD64 archive from run 51584116059
+      - name: Verify the exact AMD64 archive from run 51589714302
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -38,12 +38,12 @@ jobs:
           test "$(uname -m)" = "$CPU"
           curl -fsSL --proto '=https' --retry 3 --max-time 240 -o release.zip \
             -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/17766503435/zip"
-          echo '7aa1e976d1805d37b955ab79558fe71095afee0922465998fc409cde80a5eaa2  release.zip' | sha256sum -c -
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/17769479338/zip"
+          echo 'b78eb5f204901d1e09caaeca95e5486c8f4caaa492fc6bb22faa0a2f40fe9886  release.zip' | sha256sum -c -
           unzip -q release.zip -d archive
           cd archive
-          echo '99754e89714c2ccc417cc0f186f2be6c1f59ce4c7118a16953af05688543c206  unifi-os-server-amd64.tar.gz' | sha256sum -c -
-          test "$(tail -1 BUILD.txt)" = "unifi-os-server:6.0.24-discovery-8d2dd5f2"
+          echo '2e55d58bd07af67c8203db6f9caf16c9c996cd97ecfc3ea2127da52d2cec633a  unifi-os-server-amd64.tar.gz' | sha256sum -c -
+          test "$(tail -1 BUILD.txt)" = "unifi-os-server:6.0.24-discovery-c42c9b87"
           test "$(head -1 BUILD.txt)" = "$REVISION"
           cat BUILD.txt
       - name: Verify the pinned Compose template, Docker 24.0.2 and Compose 2.20.1
@@ -283,7 +283,10 @@ jobs:
           s.pop("pids_limit", None)
           s.pop("networks", None)
           s["restart"] = "unless-stopped"
-          s["extra_hosts"] = {"host.docker.internal":"127.0.0.1", "host.containers.internal":"host-gateway"}
+          if phase not in ("plain", "reverted"):
+              s["extra_hosts"] = {"host.docker.internal":"127.0.0.1", "host.containers.internal":"host-gateway"}
+          else:
+              assert "host-gateway" in str(s["extra_hosts"])
           s["healthcheck"]["start_period"] = "180s"
           # Sample the same health command more often on the disposable VM.
           s["healthcheck"]["interval"] = "10s"
@@ -296,12 +299,23 @@ jobs:
           s["volumes"] = ["/sys/fs/cgroup:/sys/fs/cgroup:rw"] + [f"{k}:{v}" for k,v in mounts.items()]
           s["ports"] = [f"{host}:11443:443/tcp", "8080:8080/tcp", "6789:6789/tcp",
                         "3478:3478/udp", "5514:5514/udp", "10001:10002/udp"]
-          assert phase in ("strict","control","shared")
+          assert phase in ("strict","control","shared","plain","reverted")
           networks = "192.0.2.151/32" + (",172.16.0.0/12" if phase == "strict" else "")
-          s["environment"].update(UOS_MANAGEMENT_IP=host, UOS_MANAGEMENT_PORT="11443",
-                                  UOS_DISCOVERY_PROXY_WINDOW=str(phase != "strict").lower(),
-                                  UOS_DISCOVERY_LOOPBACK=str(phase != "control").lower(),
-                                  UOS_DISCOVERY_CIDRS=networks)
+          # Test the documented minimum on plain, with no extra CIDR,
+          # management port override, cloud adapter or special host mapping.
+          env=s["environment"]
+          assert "UOS_DISCOVERY_LOOPBACK" not in env
+          if phase != "reverted":
+              env["UOS_MANAGEMENT_IP"]=host
+          if phase in ("shared", "control", "plain"):
+              env["UOS_DISCOVERY_PROXY_WINDOW"]="true"
+          if phase in ("strict","shared","control"):
+              env.update(UOS_DISCOVERY_CIDRS=networks, UOS_MANAGEMENT_PORT="11443")
+          if phase == "control":
+              # Exercise the existing service override fallback in this single disposable container.
+              override="/etc/systemd/system/uos-discovery-client.service.d"
+              s["entrypoint"]=["/bin/bash","-ec",
+                  f"mkdir -p {override} && echo '# Existing service override' > {override}/50-local.conf && exec /root/uos-entrypoint.sh"]
           pathlib.Path("lab.json").write_text(json.dumps({"services":{"unifi-os-server":s}, "volumes":{k:{} for k in mounts}}))
           PY
           phase=setup
@@ -385,14 +399,14 @@ jobs:
           phase=load
           d image load -q -i /lab/images.tar
           server=unifi-os-server
-          d image tag unifi-os-server:6.0.24-discovery-8d2dd5f2 lab/candidate:local
+          d image tag unifi-os-server:6.0.24-discovery-c42c9b87 lab/candidate:local
           expected=$(d image inspect lab/candidate:local -f '{{.Id}}')
           echo "Loaded AMD64 archive $expected"
-          test "$expected" = sha256:0950066e318c82bc7c2dfb0ee49834c7c4688bb0e46ae6ff0f1f1bc5d7ab34c0
+          test "$expected" = sha256:67bd28c939fffbbfc241f7aaed47ab5510f31e7ad900af0db0bc1f163fe3f1f7
           exec_lab() { d exec "$server" "$@"; }
           probe() { local id=$1; shift; client "$id" python3 mobile-client.py "$id" "$@"; }
           window() { exec_lab uos-discovery-proxy "$@"; }
-          for phase in strict control shared; do
+          for phase in strict control shared plain reverted; do
             python3 configure.py "$phase"
             compose up -d --pull never --force-recreate
             test "$(d ps -aq | wc -l)" = 1
@@ -422,16 +436,23 @@ jobs:
             echo "Ready $phase after $((SECONDS-started)) seconds"
             exec_lab test ! -e /run/uos-discovery-window
             exec_lab test ! -e /run/uos-discovery-proxy
+            exec_lab sh -ec 'test -z "${UOS_DISCOVERY_LOOPBACK+x}"'
+            if [[ $phase == strict || $phase == reverted ]]; then
+              exec_lab sh -ec 'test -z "${UOS_DISCOVERY_PROXY_WINDOW+x}"'
+            else
+              exec_lab sh -ec 'test "$UOS_DISCOVERY_PROXY_WINDOW" = true'
+              test "$(window status)" = closed
+            fi
             main=$(exec_lab systemctl show uos-discovery-client -p MainPID --value)
             test "$main" -gt 1
             exec_lab grep -Fq /usr/bin/uos-discovery-client "/proc/$main/maps"
             exec_lab systemctl show -p FragmentPath -p DropInPaths -p NRestarts uos-discovery-client
             d logs "$server" 2>&1 | grep -Ei 'Local handling enabled|Keeping the original UniFi discovery launch|Setting APP_VERSION|Setting APP_MODEL' || true
             if exec_lab grep -Fq /usr/local/lib/uos-discovery-loop.so "/proc/$main/maps"; then
-              test "$phase" = shared
-              echo 'SCOPE verified discovery client loaded the loopback library'
+              [[ $phase == shared || $phase == plain ]]
+              echo "SCOPE automatic handling active in $phase without a secondary flag"
             else
-              test "$phase" != shared
+              [[ $phase == strict || $phase == control || $phase == reverted ]]
               echo "SCOPE original launch verified in $phase"
             fi
             if [[ $phase == strict ]]; then
@@ -446,18 +467,42 @@ jobs:
               exec_lab rm -f /run/uos-discovery-window
               probe 151 strictClosed 42101 direct/quiet
             elif [[ $phase == control ]]; then
-              # Identical image and shared mode with only loopback handling off.
+              exec_lab grep -Fxq '# Existing service override' /etc/systemd/system/uos-discovery-client.service.d/50-local.conf
+              exec_lab test ! -e /run/systemd/system/uos-discovery-client.service.d/90-uos-discovery-loop.conf
               window open --direct
               sleep 20
               baseline=$(window status)
-              echo "CONTROL idle, loopback off, $baseline"
+              echo "CONTROL idle, custom service fallback, $baseline"
               grep -Eq '[(][1-9][0-9]?/32 probes used[)]' <<<"$baseline"
               window close
+            elif [[ $phase == plain ]]; then
+              # Other clients and ports in this phase are kept separate from the 68-probe trace.
+              exec_lab sh -ec 'test -z "${UOS_DISCOVERY_CIDRS+x}" && test -z "${UOS_MANAGEMENT_PORT+x}"'
+              exec_lab awk '$2=="host.docker.internal" && $1 != "127.0.0.1" {ok=1} END{exit !ok}' /etc/hosts
+              if window open --direct; then echo 'direct mode opened without a CIDR'; exit 1; fi
+              test "$(window status)" = closed
+              probe 151 plainClosed 43400 broadcast/quiet | sed '/^MOBILE_DATA /d'
+              window open
+              sleep 20
+              probe 151 plainFirst 43401 broadcast/published | sed '/^MOBILE_DATA /d'
+              probe 152 plainSecond 43402 broadcast/published | sed '/^MOBILE_DATA /d'
+              window status | grep -F '(4/32 probes used)'
+              echo 'SCOPE minimal shared configuration, original host mappings, four client replies'
+              exec_lab test -f /run/uos-discovery-proxy
+              # Leave the window open, then recreate without discovery options.
+            elif [[ $phase == reverted ]]; then
+              exec_lab test ! -e /run/systemd/system/uos-discovery-client.service.d/90-uos-discovery-loop.conf
+              if window open; then echo 'unexpected shared access after removing the option'; exit 1; fi
+              probe 151 revertedClosed 43403 direct/quiet broadcast/quiet | sed '/^MOBILE_DATA /d'
+              pid=$(d inspect -f '{{.State.Pid}}' "$server")
+              timeout -k 3 22 nsenter -t "$pid" -n tcpdump -i eth0 -p -nn -q -c 1 -s 48 'udp and dst host 255.255.255.255 and dst port 10001 and udp[4:2] = 12' >reverted.log
+              grep -Fq '255.255.255.255.10001:' reverted.log
+              echo 'SCOPE vendor launch and broadcasts restored on recreation without the flag'
             else
               window open --direct
               sleep 20
               idle=$(window status)
-              echo "CONTROL idle, loopback on, $idle"
+              echo "CONTROL idle, automatic handling, $idle"
               [[ $idle == open* && $idle != *"probes used"* ]]
               window close
               matrix() {
@@ -708,6 +753,10 @@ jobs:
           grep -q '^PASS strict ' serial.log
           grep -q '^PASS control ' serial.log
           grep -q '^PASS shared ' serial.log
+          grep -q '^PASS plain ' serial.log
+          grep -q '^PASS reverted ' serial.log
+          grep -q '^SCOPE minimal shared configuration' serial.log
+          grep -q '^SCOPE vendor launch and broadcasts restored' serial.log
           sed -n 's/^MOBILE_DATA //p' serial.log > sessions.txt
           echo "Trace contains $(wc -l < sessions.txt) individual VM probes"
           grep '^MISSING ' serial.log >missing.log || true
