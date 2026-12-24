@@ -8,7 +8,8 @@ use strict;
 use warnings;
 use IO::Select;
 use Socket qw(AF_INET inet_pton);
-use Time::HiRes qw(time);
+use Time::HiRes qw(time clock_gettime CLOCK_BOOTTIME);
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
 use IO::Socket::INET;
 
 $| = 1;
@@ -16,6 +17,124 @@ $| = 1;
 # Exit on stop so the port is freed right away, PID 1 ignores signals without a handler
 # The image stops with SIGRTMIN+3 (NUM37) for systemd
 $SIG{TERM} = $SIG{INT} = $SIG{NUM37} = sub { exit 0 };
+
+# Log each device at most every 10 seconds
+my %last_logged;
+
+# Only the in-container forwarder can return console replies. Keep the
+# positional host relay and device announcements one-way.
+my %probes = ("\x01\x00\x00\x00" => "\x01\x00", "\x02\x08\x00\x00" => "\x02\x09");
+my $address = inet_pton(AF_INET, $ENV{UOS_MANAGEMENT_IP} // '');
+my $port = $ENV{UOS_MANAGEMENT_PORT} // 11443;
+my @networks;
+
+sub valid_endpoint {
+    return unless $address && unpack('C', $address) !~ /^(0|127)$/ && unpack('C', $address) < 224;
+    return unless $port =~ /\A[1-9][0-9]{0,4}\z/ && $port <= 65535;
+    return 1;
+}
+
+sub networks {
+    my ($list) = @_;
+    return () unless valid_endpoint();
+    my @result;
+    for my $cidr (split /,/, $list, -1) {
+        my ($base, $bits) = $cidr =~ m{\A([0-9.]+)/([1-9]|[12][0-9]|3[0-2])\z};
+        return () unless defined $bits;
+        my $bytes = inet_pton(AF_INET, $base) or return ();
+        my $mask = (0xffffffff << (32 - $bits)) & 0xffffffff;
+        push @result, [$mask, unpack('N', $bytes) & $mask];
+    }
+    return @result;
+}
+
+sub allowed {
+    my ($source) = @_;
+    my $number = unpack('N', $source);
+    return scalar grep { ($number & $_->[0]) == $_->[1] } @networks;
+}
+
+# Only a single private IPv4 default gateway on the container's eth0 is
+# eligible. Never infer a proxy from a probe, an arbitrary CIDR or DNS.
+sub private_gateway {
+    my ($a, $b) = unpack('CC', $_[0]);
+    return $a == 10 || ($a == 172 && $b >= 16 && $b <= 31) || ($a == 192 && $b == 168);
+}
+
+sub bridge_gateway {
+    open my $routes, '<', '/proc/net/route' or return;
+    my $gateway;
+    while (<$routes>) {
+        my ($dev, $dst, $via, $flags, undef, undef, undef, $mask) = split;
+        next unless defined $mask && $dst eq '00000000' && $mask eq '00000000';
+        return if defined $gateway || $dev ne 'eth0' || $via !~ /\A[0-9A-Fa-f]{8}\z/;
+        return unless $flags =~ /\A[0-9A-Fa-f]{4,8}\z/ && (hex($flags) & 3) == 3;
+        $gateway = pack('L', hex($via));
+    }
+    return unless defined $gateway && private_gateway($gateway);
+    return $gateway;
+}
+
+my $control = $0 =~ m{(?:^|/)uos-discovery-proxy\z};
+my $local = $control || !@ARGV;
+my $cidrs = $ENV{UOS_DISCOVERY_CIDRS} // '';
+if ($local && length($cidrs)) {
+    @networks = networks($cidrs);
+    warn "Invalid management endpoint or discovery CIDRs, using one-way forwarding\n" unless @networks;
+}
+
+my $marker = '/run/uos-discovery-proxy';
+my $opt_in = $local && ($ENV{UOS_DISCOVERY_PROXY_WINDOW} // '') eq 'true';
+my $gateway = $opt_in ? bridge_gateway() : undef;
+my $enabled = $opt_in && defined($gateway) && valid_endpoint() &&
+    (!length($cidrs) || (@networks && !allowed($gateway)));
+
+# The timestamp belongs to this boot. Neither a wall-clock change nor
+# touching the file can extend the window. Recheck it before each reply.
+sub proxy_window {
+    return unless $enabled;
+    my @st = lstat($marker);
+    return unless @st && -f _ && $st[4] == $> && !($st[2] & 0077) && $st[7] <= 32;
+    open my $fh, '<', $marker or return;
+    my $opened = do { local $/; <$fh> };
+    return unless defined $opened && $opened =~ /\A[0-9]+(?:\.[0-9]+)?\n\z/;
+    my $now = clock_gettime(CLOCK_BOOTTIME);
+    return unless $opened <= $now && $now < $opened + 60;
+    return unless (bridge_gateway() // '') eq $gateway;
+    return 0 + $opened;
+}
+
+sub close_proxy {
+    unlink($marker) || $!{ENOENT} or die "Cannot close discovery window: $!\n";
+}
+
+if ($control) {
+    die "Usage: uos-discovery-proxy open|status|close\n"
+        unless @ARGV == 1 && $ARGV[0] =~ /\A(?:open|status|close)\z/;
+    if ($ARGV[0] eq 'close') {
+        close_proxy();
+        print "closed\n";
+        exit;
+    }
+    die "Requires UOS_DISCOVERY_PROXY_WINDOW=true, a valid management endpoint, and one private eth0 gateway outside the trusted CIDRs\n"
+        unless $enabled;
+    my $opened = proxy_window();
+    if ($ARGV[0] eq 'open' && !defined $opened) {
+        close_proxy();
+        sysopen my $fh, $marker, O_WRONLY | O_CREAT | O_EXCL, 0600 or die "Cannot open window: $!\n";
+        $opened = clock_gettime(CLOCK_BOOTTIME);
+        print {$fh} "$opened\n" or die "Cannot write window: $!\n";
+        close $fh or die "Cannot save window: $!\n";
+        warn "Any client forwarded by the shared gateway may discover this console for 60 seconds.\n";
+    }
+    if (defined $opened) {
+        printf "open via %s (%.1f seconds left)\n", inet_ntoa($gateway),
+            $opened + 60 - clock_gettime(CLOCK_BOOTTIME);
+    } else {
+        print "closed\n";
+    }
+    exit;
+}
 
 my $listen_port = $ARGV[0] // 10002;
 my ($target_host, $target_port) = split /:/, ($ARGV[1] // '127.255.255.255:10001');
@@ -28,37 +147,10 @@ my $in = IO::Socket::INET->new(Proto => 'udp', LocalAddr => '0.0.0.0', LocalPort
 my $out = IO::Socket::INET->new(Proto => 'udp', Broadcast => 1)
     or die "Unable to open broadcast socket: $!\n";
 
+# The forwarder never inherits a proxy window after a restart.
+close_proxy() if $opt_in;
+warn "Proxy discovery unavailable, check bridge and management settings\n" if $opt_in && !$enabled;
 print "Forwarding discovery from udp $listen_port to $target_host:$target_port\n";
-
-# Log each device at most every 10 seconds
-my %last_logged;
-
-# Only the in-container forwarder can return console replies. Keep the
-# positional host relay and device announcements one-way.
-my %probes = ("\x01\x00\x00\x00" => "\x01\x00", "\x02\x08\x00\x00" => "\x02\x09");
-my $address = inet_pton(AF_INET, $ENV{UOS_MANAGEMENT_IP} // '');
-my $port = $ENV{UOS_MANAGEMENT_PORT} // 11443;
-my @networks;
-
-sub networks {
-    my ($list) = @_;
-    return () unless $address && unpack('C', $address) !~ /^(0|127)$/ && unpack('C', $address) < 224;
-    return () unless $port =~ /\A[1-9][0-9]{0,4}\z/ && $port <= 65535;
-    my @result;
-    for my $cidr (split /,/, $list, -1) {
-        my ($base, $bits) = $cidr =~ m{\A([0-9.]+)/([1-9]|[12][0-9]|3[0-2])\z};
-        return () unless defined $bits;
-        my $bytes = inet_pton(AF_INET, $base) or return ();
-        my $mask = (0xffffffff << (32 - $bits)) & 0xffffffff;
-        push @result, [$mask, unpack('N', $bytes) & $mask];
-    }
-    return @result;
-}
-
-if (!@ARGV && length($ENV{UOS_DISCOVERY_CIDRS} // '')) {
-    @networks = networks($ENV{UOS_DISCOVERY_CIDRS});
-    warn "Invalid management endpoint or discovery CIDRs, using one-way forwarding\n" unless @networks;
-}
 
 sub window_open {
     my $opened = (stat('/run/uos-discovery-window'))[9] // 0;
@@ -99,12 +191,34 @@ my $select = IO::Select->new($in, $out);
 my %pending;
 my ($second, $count) = (0, 0);
 
+# Bound the entire proxy window regardless of client count or source ports.
+my ($generation, $used, @recent);
+sub proxy_budget {
+    my ($opened) = @_;
+    my $now = clock_gettime(CLOCK_BOOTTIME);
+    if (!defined $generation || $generation != $opened) {
+        ($generation, $used) = ($opened, 0);
+    }
+    shift @recent while @recent && $recent[0] <= $now - 1;
+    return if $used >= 32 || @recent >= 8;
+    push @recent, $now;
+    ++$used;
+    return 1;
+}
+
 sub forward {
     my $sender = $in->recv(my $packet, 2048) or return;
     my ($source_port, $source) = sockaddr_in($sender);
-    my $number = unpack('N', $source);
-    if (@networks && $source_port && exists $probes{$packet} && window_open() &&
-        grep { ($number & $_->[0]) == $_->[1] } @networks) {
+    my ($proxy, $strict);
+    if ($source_port && exists $probes{$packet}) {
+        if (defined $gateway && $source eq $gateway) {
+            $proxy = proxy_window();
+        } elsif (@networks && allowed($source)) {
+            $strict = window_open();
+        }
+    }
+    if (defined $proxy || $strict) {
+        return if defined $proxy && !proxy_budget($proxy);
         # Limit outstanding sockets and bound the number of replies per second.
         my $now = time;
         ($second, $count) = (int($now), 0) if int($now) != $second;
@@ -114,7 +228,8 @@ sub forward {
         $socket->send($packet, 0, $target) or return;
         $select->add($socket);
         $pending{fileno($socket)} = {
-            socket => $socket, peer => $sender, expected => $probes{$packet}, expires => $now + 1
+            socket => $socket, peer => $sender, expected => $probes{$packet},
+            proxy => $proxy, expires => $now + 1
         };
         return;
     }
@@ -152,7 +267,13 @@ while (1) {
         my $request = $pending{fileno($socket)} or next;
         my ($port, $ip) = sockaddr_in($peer);
         next unless $port == $target_port && unpack('C', $ip) == 127;
-        next if time >= $request->{expires} || !window_open();
+        next if time >= $request->{expires};
+        if (defined $request->{proxy}) {
+            my $active = proxy_window();
+            next unless defined $active && $active == $request->{proxy};
+        } else {
+            next unless window_open();
+        }
         my $reply = console_reply($packet, $request->{expected});
         next unless defined $reply;
         $in->send($reply, 0, $request->{peer});
