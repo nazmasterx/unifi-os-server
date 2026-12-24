@@ -441,15 +441,20 @@ jobs:
           # incoming device announcement on fresh boot and after rollback.
           check_announcement() {
             local pid monitor
+            # Do not see a previous phase's readiness line before the new
+            # background shell has opened its own capture descriptor.
+            local capture="capture-$phase.log"
+            : > "$capture"
             pid=$(d inspect -f '{{.State.Pid}}' "$server")
             timeout -k 2 12 nsenter -t "$pid" -n tcpdump -i lo -p -lnn -q -c 1 -s 100 \
-              'udp and dst host 127.255.255.255 and dst port 10001 and udp[4:2] = 41' >announcement.log 2>capture.log &
+              'udp and dst host 127.255.255.255 and dst port 10001 and udp[4:2] = 41' >announcement.log 2>>"$capture" &
             monitor=$!
             for try in {1..30}; do
-              grep -q 'listening on lo' capture.log && break
+              grep -q 'listening on lo' "$capture" && break
+              if ! kill -0 "$monitor" 2>/dev/null; then break; fi
               sleep .1
             done
-            grep -q 'listening on lo' capture.log
+            grep -q 'listening on lo' "$capture" || { cat "$capture" >&2; return 1; }
             client 151 python3 - <<'PY'
           import socket, struct
           def tlv(tag, value):
