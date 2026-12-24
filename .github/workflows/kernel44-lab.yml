@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        flavour: [geminilake]
+        flavour: [geminilake, upstream]
     env:
       FLAVOUR: ${{ matrix.flavour }}
       CPU: x86_64
@@ -26,7 +26,7 @@ jobs:
           nproc
           df -h .
           ls -l /dev/kvm || true
-          sudo apt-get update -qq
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 gcc-11 bc flex bison libelf-dev libssl-dev libncurses-dev xz-utils
           mkdir -p out
       - name: Retrieve the matching lab kernel
@@ -182,7 +182,7 @@ jobs:
               cond_syscall(sys_syno_notify_add_watch);
               cond_syscall(sys_syno_notify_remove_watch);
               cond_syscall(sys_syno_archive_overwrite);
-              OPTIONAL
+          OPTIONAL
               # Match the Intel-only CPU set in the actual Gemini Lake config.
               grep -E 'CONFIG_(PROCESSOR_SELECT|CPU_SUP_|X86_MCE(=|_INTEL|_AMD))' synoconfigs/geminilake >> "$seed"
               # Run the two published vendor code paths on virtual hardware.
@@ -323,7 +323,7 @@ jobs:
           # Use userspace that still supports the legacy cgroup hierarchy.
           sudo apt-get install -y -qq --no-install-recommends debootstrap debian-archive-keyring
           sudo debootstrap --arch=amd64 --variant=minbase --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
-            --include=systemd-sysv,dbus,iproute2,iptables,kmod,python3,curl,procps,util-linux,conntrack,e2fsprogs,ca-certificates,diffutils,iputils-ping \
+            --include=perl,systemd-sysv,dbus,iproute2,iptables,kmod,python3,curl,procps,util-linux,conntrack,e2fsprogs,ca-certificates,diffutils,iputils-ping \
             bullseye "$guest" https://deb.debian.org/debian >bootstrap.log 2>&1 || { tail -35 bootstrap.log; sudo tail -20 "$guest/debootstrap/debootstrap.log" || true; exit 1; }
           tail -n 3 bootstrap.log
           sudo chroot "$guest" update-alternatives --set iptables /usr/sbin/iptables-legacy
@@ -987,6 +987,74 @@ jobs:
           LAB
           bash -n guest-tests.sh
           sudo install -m 755 guest-tests.sh "$guest/lab/guest-tests.sh"
+          sudo install -d "$guest/lab/live-source"
+          sudo install -m 644 candidate/test-management.py candidate/uos-discovery-forwarder.pl "$guest/lab/live-source/"
+          sudo tee "$guest/lab/extra-soak.py" >/dev/null <<'SOAK'
+          """Independent loopback-only stress run of the real forwarder logic and synthetic gateway fixture."""
+          from pathlib import Path
+          import socket, time, importlib.util, subprocess, sys
+          p=Path('live-source/test-management.py').resolve()
+          spec=importlib.util.spec_from_file_location('management',p)
+          lib=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(lib)
+          case=lib.Discovery()
+          count=0
+          blocked=0
+          started=time.monotonic()
+          try:
+              case.start(cidrs='127.0.0.2/32',UOS_DISCOVERY_PROXY_WINDOW='true')
+              direct=case.udp('127.0.0.2')
+              direct.settimeout(0.30)
+              other=case.udp('127.0.0.3')
+              other.settimeout(0.10)
+              proc=next(fn.__self__ for fn,*_ in case._cleanups if isinstance(getattr(fn,'__self__',None),subprocess.Popen))
+              fd=Path('/proc')/str(proc.pid)/'fd'
+              first=len(list(fd.iterdir()))
+              probes=((bytes.fromhex('01000000'),bytes.fromhex('0100')),(bytes.fromhex('02080000'),bytes.fromhex('0209')))
+              print('Start with', first, 'open descriptors')
+              for batch in range(40):
+                  args=('--direct',) if batch%2==0 else ()
+                  case.assertEqual(case.proxy('open',*args),'open')
+                  for burst in range(4):
+                      requests=[]
+                      for idx in range(8):
+                          sock=direct if args and idx%2 else case.client
+                          q,h=probes[(idx//2+burst)%2]
+                          peer=case.forward(q,sock)
+                          requests.append((peer,h,sock))
+                      case.assertEqual(len(set(p for p,_,_ in requests)),8)
+                      expected={case.client:[],direct:[]}
+                      for idx,(peer,h,sock) in enumerate(reversed(requests)):
+                          mark=f"{batch:02}{burst}{idx}".encode()
+                          case.core.sendto(lib.packet(h).replace(b"test",mark),peer)
+                          expected[sock].append(lib.packet(h,lib.IP,10443).replace(b"test",mark))
+                      for sock, packets in expected.items():
+                          replies=[]
+                          for _ in packets:
+                              data,who=sock.recvfrom(4096)
+                              case.assertEqual(who,case.dest)
+                              replies.append(data)
+                              count+=1
+                          case.assertCountEqual(replies,packets)
+                      time.sleep(1.08)
+                  case.assertEqual(case.proxy('open',*args),'open')
+                  case.core.settimeout(0.16)
+                  case.client.sendto(probes[0][0],case.dest)
+                  with case.assertRaises(socket.timeout):case.core.recv(4096)
+                  case.core.settimeout(1)
+                  blocked+=1
+                  case.quiet(client=other)
+                  case.assertEqual(case.proxy('close'),'closed')
+                  case.quiet(client=direct)
+                  case.quiet()
+                  case.assertFalse(case.proxy_window.exists())
+                  case.assertEqual(len(list(fd.iterdir())),first)
+                  if (batch+1)%5==0:
+                      print('cycles',batch+1,'replies',count,'capped requests',blocked,'seconds',round(time.monotonic()-started),'FDs',len(list(fd.iterdir())))
+              print('Endurance PASS')
+          finally:
+              case.doCleanups()
+          SOAK
           cat > run-guest <<'RUN'
           #!/bin/bash
           set -u
@@ -1004,8 +1072,18 @@ jobs:
             rc=1
           else
             echo "No AVX advertised"
+            cd /lab || exit 1
+            # Independent loopback simulation runs beside the two real network clients.
+            python3 -u extra-soak.py >/run/soak.log 2>&1 &
+            soak=$!
             bash /lab/guest-tests.sh
             rc=$?
+            if [[ "$rc" == 0 ]]; then
+              wait "$soak" || rc=1
+            else
+              kill "$soak" 2>/dev/null || true
+            fi
+            cat /run/soak.log
           fi
           echo "UOS_GUEST_RESULT=$rc"
           sync
@@ -1056,6 +1134,7 @@ jobs:
             -kernel out/bzImage -append "$cmdline" -pidfile vm.pid -nic none -display none -monitor none -serial stdio \
             -device virtio-rng-pci -drive file=lab.raw,format=raw,if=virtio -no-reboot 2>&1 | \
             stdbuf -oL tr -d '\r' | tee serial.log | sed -u 's/^/guest | /'
+          grep -Fxq 'Endurance PASS' serial.log
           if [[ "$FLAVOUR" == geminilake ]]; then
             grep -Fxq 'Kernel 4.4.302+ cgroups 1' serial.log
             grep -Fxq 'CONFIG_SYNO_NF_NAT_WORKAROUND=y' serial.log
