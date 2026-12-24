@@ -232,6 +232,11 @@ jobs:
                   c.close()
 
 
+          if name == 'dualHTTPS':
+              status = check_https()
+              print("DUAL pinned HTTPS", address, status, flush=True)
+              assert status == 200
+              sys.exit(0)
           if name == 'pin':
               print('Pinned lab HTTPS endpoint before probing, status', check_https(True))
               sys.exit(0)
@@ -559,6 +564,79 @@ jobs:
               window status | grep -F '(4/32 probes used)'
               echo 'SCOPE minimal shared configuration, original host mappings, four client replies'
               exec_lab test -f /run/uos-discovery-proxy
+              # Exercise ordering with no trusted CIDRs. Keep the 68-probe replay comparable.
+              window close
+              window open
+              {
+                probe 151 minimalDirectFirst 43500 direct/quiet broadcast/translated
+                probe 151 minimalFresh 43501 broadcast/published
+                probe 152 minimalBroadcastFirst 43502 broadcast/published direct/published
+              } >order.log
+              sed '/^MOBILE_DATA /d' order.log
+              if grep -q '^MISSING ' order.log; then exit 1; fi
+              test "$(grep -c 'pinned HTTPS 200' order.log)" -eq 4
+              window status | grep -F '(8/32 probes used)'
+              window close
+              echo 'SCOPE minimal order and recovery on a fresh client socket'
+
+              # A second server interface on the same internal switch. Both are virtual
+              # links in this guest only. Observe duplicates and their cost separately.
+              ip link add p-secondary type veth peer name lan1
+              ip link set p-secondary netns uos-switch
+              ip link set lan1 netns uos-server
+              ip -n uos-switch link set p-secondary master sw
+              ip -n uos-switch link set p-secondary mtu 9000 up
+              ip -n uos-switch link set p-server mtu 9000
+              ip -n uos-server link set lan0 mtu 9000
+              ip -n uos-server link set lan1 mtu 9000 up
+              ip -n uos-server addr add 192.0.2.204/24 dev lan1
+              ip -n uos-server -o link show | grep -E 'lan[01].*mtu 9000'
+              ip -n uos-server route get 192.0.2.151 | grep -E 'dev lan0 .*src 192.0.2.203'
+              test -z "$(ip -n uos-server route show default)"
+              cat > dual.py <<'PY'
+          import socket, sys, time
+          from pathlib import Path
+          from client import HOST, PROBES, validate
+
+          address = "192.0.2." + sys.argv[1]
+          assert address in ("192.0.2.151", "192.0.2.152")
+          port = int(sys.argv[2])
+          opened = sys.argv[3] == "open"
+          with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+              sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+              sock.bind((address, port))
+              for q, header in PROBES:
+                  sock.sendto(bytes.fromhex(q), ("255.255.255.255",10001))
+                  end = time.monotonic() + 1.1
+                  replies = []
+                  while time.monotonic() < end:
+                      sock.settimeout(max(0.001, end - time.monotonic()))
+                      try:
+                          packet, peer = sock.recvfrom(65535)
+                      except socket.timeout:
+                          break
+                      assert validate(packet, header, 11443) == Path("console").read_bytes()
+                      replies.append(peer)
+                  print("DUAL", address, sys.argv[3], q, "replies", replies, flush=True)
+                  if opened:
+                      assert replies and all(peer == (HOST, 10001) for peer in replies), replies
+                  else:
+                      assert not replies, replies
+          PY
+              client 151 python3 dual.py 151 43510 closed
+              window open
+              for id in 151 152; do
+                client "$id" python3 dual.py "$id" 43511 open
+                client "$id" python3 mobile-client.py "$id" dualHTTPS
+              done
+              window status
+              window close
+              client 152 python3 dual.py 152 43513 closed
+              ip -n uos-server link del lan1
+              ip -n uos-server link set lan0 mtu 1500
+              ip -n uos-switch link set p-server mtu 1500
+              echo 'SCOPE dual interface broadcast identity and closed windows'
+              window open
               # Leave the window open, then recreate without discovery options.
             elif [[ $phase == reverted || $phase == factory ]]; then
               exec_lab test ! -e /run/systemd/system/uos-discovery-client.service.d/90-uos-discovery-loop.conf
@@ -712,6 +790,19 @@ jobs:
               window status | grep -F '(1/32 probes used)'
               echo 'SCOPE other program still consumes one probe through Docker'
               window close
+              # Five-minute trusted replies should survive closing a simultaneous
+              # shared window, and cease on removal of their independent marker.
+              exec_lab touch /run/uos-discovery-window
+              window open --direct
+              probe 151 combinedTrusted 43521 direct/published | sed '/^MOBILE_DATA /d'
+              probe 152 combinedBroadcast 43522 broadcast/published | sed '/^MOBILE_DATA /d'
+              window status | grep -F '(2/32 probes used)'
+              window close
+              probe 151 combinedStillTrusted 43523 direct/published | sed '/^MOBILE_DATA /d'
+              probe 152 combinedClosed 43524 broadcast/quiet | sed '/^MOBILE_DATA /d'
+              exec_lab rm -f /run/uos-discovery-window
+              probe 151 combinedBothClosed 43525 direct/quiet | sed '/^MOBILE_DATA /d'
+              echo 'SCOPE trusted replies and shared replies closed independently'
               # Retain the original sequence above. Retest both fixed-port orders
               # in a separate fresh window without changing the container.
               window open --direct
@@ -828,6 +919,9 @@ jobs:
           test "$(grep -c '^CORE local client true stock alias false published HTTPS override false' serial.log)" -eq 2
           test "$(grep -c '^CORE local client false stock alias true published HTTPS override false' serial.log)" -eq 4
           grep -q '^SCOPE minimal shared configuration' serial.log
+          grep -q '^SCOPE minimal order' serial.log
+          grep -q '^SCOPE dual interface' serial.log
+          grep -q '^SCOPE trusted replies' serial.log
           grep -q '^SCOPE reverted vendor launch' serial.log
           grep -q '^PASS factory ' serial.log
           for phase in factory plain reverted; do
@@ -847,7 +941,7 @@ jobs:
             echo "### Gemini Lake guest, Docker 24.0.2 and Compose 2.20.1"
             echo "Image built from $REVISION. No external NIC. Test clients on an internal switch."
             echo '~~~'
-            grep -E '^(Kernel |Driver |Engine |No AVX|Boot |Ready |Pinned |PASS |DEVICE |QUOTA |CORE |CONTROL |REFLECTION |RECOVERY |SCOPE |PATH )' serial.log
+            grep -E '^(Kernel |Driver |Engine |No AVX|Boot |Ready |Pinned |PASS |DEVICE |QUOTA |CORE |CONTROL |REFLECTION |RECOVERY |SCOPE |DUAL |PATH )' serial.log
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Identify the synthetic guest trace
