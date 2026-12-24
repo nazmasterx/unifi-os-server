@@ -1,0 +1,184 @@
+name: UniFi OS on Linux 4.4.302 and cgroup v1
+on:
+  push:
+    branches: [ci/verify-bridge-248]
+    paths: [.github/workflows/kernel44-lab.yml]
+permissions: {}
+jobs:
+  vm:
+    name: QEMU / ${{ matrix.flavour }} / cgroup v1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        flavour: [geminilake, upstream]
+    env:
+      FLAVOUR: ${{ matrix.flavour }}
+      CPU: x86_64
+      ARCH: amd64
+      BROKER_FIX: 4af76fc855ddff7090c4cbd59642bbf3a679b73a
+      DISCOVERY: f9ff3d148cc71c62a1ade12d9ec2abcbcb062b0b
+    steps:
+      - name: Prepare the disposable runner
+        run: |
+          set -euo pipefail
+          nproc
+          df -h .
+          ls -l /dev/kvm || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 gcc-11 bc flex bison libelf-dev libssl-dev libncurses-dev xz-utils
+          mkdir -p out
+      - name: Retrieve the matching lab kernel
+        id: kernel
+        uses: actions/cache/restore@v4
+        with:
+          path: out
+          key: kernel44-${{ matrix.flavour }}-895c0eed289ee26c23
+      - name: Build the virtual hardware kernel from the pinned source
+        if: steps.kernel.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          if [[ "$FLAVOUR" == geminilake ]]; then
+            url=https://global.synologydownload.com/download/ToolChain/Synology%20NAS%20GPL%20Source/7.4-90080/geminilake/linux-4.4.x.txz
+            sha=b95d1e340b6f135fbbde7044cc93b84b1cd6e55b648954d1c3007cfd97a5cddc
+          else
+            url=https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.4.302.tar.xz
+            sha=35017bb40b604e0b577fc2b87e727632b46608a2ba3a4f5858b9177f58f376b3
+          fi
+          curl -fsSL --proto '=https' --retry 3 --max-time 175 -o source.txz "$url"
+          echo "$sha  source.txz" | sha256sum -c -
+          echo "$url $sha" > out/source.txt
+          mkdir src
+          tar -xJf source.txz --no-same-owner -C src
+          kernel=$(find src -maxdepth 4 -path '*/init/Kconfig' -print -quit)
+          test -n "$kernel"
+          out=$PWD/out
+          cd "${kernel%/init/Kconfig}"
+          head -10 Makefile
+          if [[ "$FLAVOUR" == geminilake ]]; then
+            ls synoconfigs/ | head -55
+            cp synoconfigs/geminilake "$out/geminilake.config"
+            grep -E '(CGROUP|CFS_BANDWIDTH|BLK_DEV_THROTTLING|MEMCG|NAMESPACES|OVERLAY_FS|VIRTIO|VETH|SYNO_GEMINILAKE|LOCALVERSION)' "$out/geminilake.config" || true
+          fi
+          cat > lab-kernel.sh <<'KERNEL'
+          #!/usr/bin/env bash
+          # Run at the root of a freshly extracted, verified Linux 4.4.302 tarball.
+          # This is a QEMU compatibility kernel. Do not label it as a DSM build.
+          set -euo pipefail
+          export LC_ALL=C
+          compiler=${CC:-gcc-11}
+          build=(make -s ARCH=x86_64 CC="$compiler" HOSTCC="${HOSTCC:-$compiler}" LOCALVERSION=)
+          case "$("${build[@]}" kernelversion)" in 4.4.302|4.4.302+) ;; *) exit 1;; esac
+          if [[ "$FLAVOUR" == geminilake ]]; then
+              # Keep the vendor version convention and use the controller settings from DSM.
+              sed -i -E 's/^EXTRAVERSION[[:space:]]*=.*/EXTRAVERSION = +/' Makefile
+              if [[ -e .config ]]; then mv .config .config.shipped; fi
+          fi
+          seed=$(mktemp)
+          trap 'rm -f "$seed"' EXIT
+          on()  { printf 'CONFIG_%s=y\n' "$@" >> "$seed"; }
+          off() { printf '# CONFIG_%s is not set\n' "$@" >> "$seed"; }
+
+          # Start from architecture defaults, without a distribution's device drivers.
+          # Everything needed to mount the disk and start systemd is built in.
+          off LOCALVERSION_AUTO MODULES BLK_DEV_INITRD DEBUG_INFO DEBUG_KERNEL
+          on 64BIT SMP GENERIC_CPU HYPERVISOR_GUEST PARAVIRT KVM_GUEST ACPI
+          on HIGH_RES_TIMERS NO_HZ_IDLE PCI PCI_MSI RTC_CLASS RTC_DRV_CMOS
+          on BLK_DEV VIRTIO_PCI VIRTIO_PCI_LEGACY VIRTIO_BLK HW_RANDOM HW_RANDOM_VIRTIO
+          on TTY SERIAL_8250 SERIAL_8250_CONSOLE UNIX98_PTYS DEVPTS_MULTIPLE_INSTANCES
+          on IKCONFIG IKCONFIG_PROC PRINTK_TIME
+          off SCSI ATA MD USB_SUPPORT SOUND DRM HID INPUT_MOUSE INPUT_KEYBOARD
+          off WIRELESS WLAN ETHERNET VIRTIO_NET DUMMY NET_IPIP NET_IPGRE IPV6_SIT IPV6_TUNNEL IPV6_GRE
+
+          # systemd, containerd, runc and the container's own systemd instance.
+          on SYSVIPC POSIX_MQUEUE FHANDLE AUDIT BPF_SYSCALL SECCOMP KEYS SECURITY SECURITYFS
+          on NAMESPACES UTS_NS IPC_NS USER_NS PID_NS NET_NS
+          on DEVTMPFS DEVTMPFS_MOUNT TMPFS TMPFS_POSIX_ACL TMPFS_XATTR
+          on EXT4_FS EXT4_FS_POSIX_ACL EXT4_FS_SECURITY OVERLAY_FS
+          on AUTOFS4_FS FANOTIFY INOTIFY_USER
+          on CGROUPS CGROUP_DEVICE CGROUP_FREEZER CGROUP_CPUACCT CPUSETS
+          on CGROUP_SCHED FAIR_GROUP_SCHED MEMCG SWAP MEMCG_SWAP BLK_CGROUP
+          on CGROUP_NET_PRIO CGROUP_NET_CLASSID
+          # Match the limits reported unsupported by Docker on the target NAS.
+          off CFS_BANDWIDTH MEMCG_KMEM CGROUP_PIDS BLK_DEV_THROTTLING
+
+          # The only LAN consists of isolated namespaces joined with veth pairs.
+          on NET NETDEVICES NET_CORE VETH BRIDGE BRIDGE_IGMP_SNOOPING PACKET UNIX
+          on INET INET_DIAG INET_TCP_DIAG INET_UDP_DIAG IP_MULTICAST IPV6
+          on IP_ADVANCED_ROUTER IP_MULTIPLE_TABLES SYN_COOKIES
+          on NETFILTER NETFILTER_ADVANCED BRIDGE_NETFILTER NETFILTER_XTABLES
+          on NF_CONNTRACK NF_CONNTRACK_PROCFS NF_CONNTRACK_EVENTS NF_CONNTRACK_MARK
+          on NF_CONNTRACK_ZONES NF_CONNTRACK_IPV4 NF_CONNTRACK_IPV6 NF_CT_NETLINK
+          on IP_NF_IPTABLES IP_NF_FILTER IP_NF_TARGET_REJECT IP_NF_MANGLE IP_NF_RAW
+          on IP_NF_NAT IP_NF_TARGET_MASQUERADE IP_NF_TARGET_REDIRECT
+          on IP6_NF_IPTABLES IP6_NF_FILTER IP6_NF_TARGET_REJECT IP6_NF_MANGLE IP6_NF_RAW
+          on IP6_NF_NAT IP6_NF_TARGET_MASQUERADE
+          on IP_SET IP_SET_HASH_IP IP_SET_HASH_NET IP_SET_HASH_NETPORT IP_SET_HASH_IPPORT
+          on NETFILTER_XT_SET NETFILTER_XT_NAT NETFILTER_XT_MARK NETFILTER_XT_CONNMARK
+          on NETFILTER_XT_MATCH_{ADDRTYPE,COMMENT,CONNTRACK,CONNMARK,MARK,MULTIPORT,PHYSDEV,STATE}
+          on NETFILTER_XT_TARGET_{CT,CHECKSUM,TCPMSS}
+
+          on NF_NAT NF_NAT_IPV4 NF_NAT_IPV6 NF_NAT_MASQUERADE_IPV4 NF_NAT_MASQUERADE_IPV6
+          on NETFILTER_NETLINK NETFILTER_XT_TARGET_MASQUERADE
+          on EXPERT MULTIUSER PROC_FS SYSFS FILE_LOCKING POSIX_TIMERS EPOLL SIGNALFD TIMERFD EVENTFD
+          on BINFMT_ELF BINFMT_SCRIPT PRINTK KALLSYMS FUTEX ADVISE_SYSCALLS AIO SHMEM
+          on CGROUP_PERF NET_SCHED UNIX_DIAG HOTPLUG_CPU SMP
+          off IPIP IPV6_TUNNEL LOCALVERSION_AUTO
+          if [[ "$FLAVOUR" == geminilake ]]; then
+              # Start with the actual hardware profile. Build devices used at boot into the VM kernel.
+              # Preserve the vendor's controller choices rather than assuming identical limits.
+              sed -i -E '/CONFIG_(CGROUP_PIDS|CFS_BANDWIDTH|BLK_DEV_THROTTLING|MEMCG_KMEM)(=| )/d' "$seed"
+              sed -i -E '/CONFIG_(MODULES|SCSI|ATA|MD|USB_SUPPORT|ETHERNET)(=| )/d' "$seed"
+              on MODULES
+              off MODULE_SIG SYSTEM_TRUSTED_KEYRING DEBUG_INFO
+              printf 'CONFIG_LOCALVERSION=""\nCONFIG_SYSTEM_TRUSTED_KEYS=""\n' >> "$seed"
+              cat synoconfigs/geminilake "$seed" > .config
+              "${build[@]}" olddefconfig
+          else
+              KCONFIG_ALLCONFIG="$seed" "${build[@]}" alldefconfig
+          fi
+          grep -E '^CONFIG_(VIRTIO|CGROUP|MEMCG|NF_NAT|NETFILTER_XT_NAT|SYNO_GEMINILAKE|LOCALVERSION)' .config || true
+          # Check the resolved dependencies. Kconfig can silently omit requested flags.
+          for opt in X86_64 PCI VIRTIO_PCI VIRTIO_BLK SERIAL_8250_CONSOLE DEVTMPFS_MOUNT \
+              EXT4_FS OVERLAY_FS TMPFS_XATTR DEVPTS_MULTIPLE_INSTANCES IKCONFIG_PROC \
+              CGROUPS CGROUP_DEVICE CGROUP_SCHED CGROUP_CPUACCT CPUSETS MEMCG BLK_CGROUP \
+              NAMESPACES USER_NS PID_NS NET_NS IPC_NS UTS_NS SECCOMP_FILTER \
+              VETH BRIDGE BRIDGE_NETFILTER IP_NF_FILTER IP_NF_NAT IP_NF_TARGET_MASQUERADE \
+              NF_CONNTRACK_PROCFS NF_CT_NETLINK NETFILTER_XT_NAT NETFILTER_XT_MATCH_ADDRTYPE \
+              NETFILTER_XT_MATCH_CONNTRACK NETFILTER_XT_MATCH_PHYSDEV NETFILTER_XT_SET; do
+              grep -qx "CONFIG_$opt=y" .config || echo "Review CONFIG_$opt"
+          done
+          if [[ "$FLAVOUR" == upstream ]] && grep -E '^CONFIG_(CFS_BANDWIDTH|MEMCG_KMEM|CGROUP_PIDS|BLK_DEV_THROTTLING|IPV6_SIT)=y' .config; then
+              echo 'Unexpected controller or tunnel in the resolved kernel configuration.' >&2
+              exit 1
+          fi
+
+          "$compiler" --version | sed -n '1p'
+          if ! "${build[@]}" -j"${JOBS:-$(nproc)}" KCFLAGS="-fno-pie -Wno-error" bzImage >build.log 2>&1; then
+              grep -iE 'error[: ]|fatal|undefined reference|no rule|cannot find|not found' build.log | head -55 || true
+              tail -40 build.log
+              exit 1
+          fi
+          cat include/config/kernel.release
+          sha256sum .config arch/x86/boot/bzImage
+          KERNEL
+          bash lab-kernel.sh
+          cp arch/x86/boot/bzImage "$out/"
+          cp .config "$out/guest.config"
+          (cd "$out" && sha256sum bzImage guest.config > SHA256SUMS)
+      - name: Reuse the pinned kernel for guest-only retries
+        if: steps.kernel.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: out
+          key: kernel44-${{ matrix.flavour }}-895c0eed289ee26c23
+      - name: Preserve kernel provenance and the effective configuration
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-configuration-${{ matrix.flavour }}
+          path: |
+            out/*.txt
+            out/*.config
+            out/SHA256SUMS
+          retention-days: 14
