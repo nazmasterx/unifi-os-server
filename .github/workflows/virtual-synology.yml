@@ -127,6 +127,8 @@ jobs:
               parser.add_argument("client", type=ipaddress.IPv4Address)
               parser.add_argument("port", type=int)
               parser.add_argument("--malformed", action="store_true")
+              parser.add_argument("--bind", type=int)
+              parser.add_argument("--observe-peer", action="store_true")
               args = parser.parse_args()
               if args.malformed and args.expected != "quiet":
                   parser.error("--malformed requires quiet")
@@ -139,7 +141,8 @@ jobs:
               label = f"{args.client} {args.mode} {'malformed' if args.malformed else 'valid'}"
               mac = None
               with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                  sock.bind((str(args.client), 41111))  # Same source port on both clients.
+                  local = args.bind or (41111 if args.mode == "broadcast" else 41112)
+                  sock.bind((str(args.client), local))
                   sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
                   sock.settimeout(1.5)
                   for query, header in probes:
@@ -150,7 +153,8 @@ jobs:
                           packet, peer = sock.recvfrom(65535)
                       except socket.timeout:
                           sys.exit(f"{label} no reply to {query}")
-                      if peer != (HOST, 10001):
+                      print(f"{label} port {local} got {query} from {peer[0]}:{peer[1]}", file=sys.stderr)
+                      if peer[0] != HOST or (peer[1] != 10001 and not args.observe_peer):
                           sys.exit(f"{label} unexpected peer {peer}")
                       current = validate(packet, header, args.port)
                       if mac is not None and mac != current:
@@ -176,33 +180,14 @@ jobs:
           phase = sys.argv[1]
           s = json.loads(pathlib.Path("template.json").read_text())["services"]["unifi-os-server"]
           assert s["container_name"] == "unifi-os-server" and s["image"] == "ghcr.io/lemker/unifi-os-server:latest"
-          s["image"] = os.environ["IMAGE"] if phase in ("upgrade","recreate") else "lab/upstream:local"
-          # Separate experiment on another VM. Test a startup barrier in the
-          # disposable container filesystem without changing either image or the host.
-          if os.environ["PROFILE"] == "wait-for-broker":
-              wrapper = r'''set -eu
-          cat >/usr/local/sbin/lab-wait-for-rabbit <<'WAIT'
-          #!/bin/sh
-          for n in $(seq 1 25); do
-            if timeout 10 rabbitmqctl -q await_startup >/dev/null 2>&1; then exit 0; fi
-            sleep 1
-          done
-          exit 1
-          WAIT
-          chmod 755 /usr/local/sbin/lab-wait-for-rabbit
-          for file in /usr/lib/systemd/system/rabbitmq-server.service /usr/lib/systemd/system/rabbitmq-server.service.d/*.conf /etc/systemd/system/rabbitmq-server.service /etc/systemd/system/rabbitmq-server.service.d/*.conf; do
-            test -f "$file" || continue
-            if grep -Eq '^ExecStartPost=.+' "$file"; then
-              sed -i '/^ExecStartPost=./i ExecStartPost=/usr/local/sbin/lab-wait-for-rabbit' "$file"
-            fi
-          done
-          exec /root/uos-entrypoint.sh'''
-              s["entrypoint"] = ["/bin/bash", "-c", wrapper.replace("$", "$$")]
+          s["image"] = os.environ["IMAGE"] if phase in ("upgrade","recreate") else os.environ["ORIGINAL"]
           s.pop("pids_limit", None)
           s.pop("networks", None)
           s["restart"] = "unless-stopped"
           s["extra_hosts"] = {"host.docker.internal":"127.0.0.1", "host.containers.internal":"host-gateway"}
           s["healthcheck"]["start_period"] = "180s"
+          # Sample the same health command more often on the disposable VM.
+          s["healthcheck"]["interval"] = "10s"
           s["stop_grace_period"] = "60s"
           host = "192.0.2.203"
           s["environment"].update(TZ="Europe/London", HARDWARE_PLATFORM="synology", UOS_SYSTEM_IP=host)
@@ -275,6 +260,45 @@ jobs:
           d image load -i "$PWD/archive/unifi-os-server-amd64.tar.gz"
           test "$(d image inspect "$IMAGE" -f '{{.Id}}')" = "$EXPECTED"
           echo "Verified loaded image $EXPECTED"
+          export ORIGINAL=lab/upstream:local
+          if [[ "$PROFILE" == wait-for-broker ]]; then
+            # Two disposable derivatives use an ordered drop-in instead of changing
+            # any vendor file. Only the discovery derivative is saved after success.
+            mkdir broker
+            cat > broker/Dockerfile <<'DOCKER'
+          ARG SOURCE
+          FROM ${SOURCE}
+          COPY ready.conf /etc/systemd/system/rabbitmq-server.service.d/00-uos-ready.conf
+          COPY check.sh /usr/local/libexec/uos-rabbitmq-ready
+          DOCKER
+            cat > broker/ready.conf <<'CONF'
+          [Service]
+          ExecStartPost=/bin/sh /usr/local/libexec/uos-rabbitmq-ready
+          CONF
+            cat > broker/check.sh <<'READY'
+          #!/bin/sh
+          set -eu
+          # The Synology profile uses Type=simple. The regular unit uses notify.
+          if ! grep -qx 'Type=simple' /etc/systemd/system/rabbitmq-server.service.d/override.conf 2>/dev/null; then exit 0; fi
+          for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            if timeout 10 /usr/sbin/rabbitmqctl -q await_startup >/dev/null 2>&1; then exit 0; fi
+            sleep 1
+          done
+          echo 'RabbitMQ failed to start before UniFi post-start configuration' >&2
+          exit 1
+          READY
+            build_lab() {
+              sudo env DOCKER_BUILDKIT=0 DOCKER_HOST="$sock" DOCKER_CONFIG="$RUNNER_TEMP/udp24/config" "$bin/docker" build \
+                --network=none --pull=false --build-arg "SOURCE=$1" -t "$2" broker
+            }
+            build_lab "$ORIGINAL" lab/upstream:ready
+            ORIGINAL=lab/upstream:ready
+            fixed="unifi-os-server:6.0.24-discovery-ready-${GITHUB_SHA:0:8}"
+            build_lab "$IMAGE" "$fixed"
+            IMAGE=$fixed
+            EXPECTED=$(d image inspect "$IMAGE" -f '{{.Id}}')
+            echo "Testing derivative $IMAGE $EXPECTED"
+          fi
           server=unifi-os-server
           exec_lab() { d exec "$server" "$@"; }
           web() { client "$1" curl --noproxy '*' -kfSs --max-time 6 -o /dev/null https://192.0.2.203:11443/; }
@@ -424,7 +448,7 @@ jobs:
             post=$(exec_lab systemctl show rabbitmq-server -p ExecStartPost --value)
             echo "$post" | grep -Eo "path=[^ ;]+|status=[^ ;]+" || true
             if [[ "$PROFILE" == wait-for-broker ]]; then
-              [[ "$post" == *"path=/usr/local/sbin/lab-wait-for-rabbit"* ]] || echo "::warning::No wait hook was loaded"
+              [[ "$post" == *"/usr/local/libexec/uos-rabbitmq-ready"*"path=/usr/sbin/rabbitmqctl"* ]] || { echo "::error::No readiness check before vendor hook"; exit 1; }
             fi
             broker=pass
             if ! exec_lab systemctl is-active --quiet rabbitmq-server ||
@@ -474,7 +498,7 @@ jobs:
             both quiet
             case "$phase" in
               original|rollback)
-                test "$(d inspect -f '{{.Config.Image}}' "$server")" = lab/upstream:local
+                test "$(d inspect -f '{{.Config.Image}}' "$server")" = "$ORIGINAL"
                 exec_lab test ! -e /usr/local/sbin/uos-discovery-proxy
                 udp 151 directed quiet
                 ;;
@@ -485,6 +509,7 @@ jobs:
                 exec_lab curl -fsS --max-time 4 http://127.0.0.1:11012/interfaces | grep -Fq 192.0.2.203
                 check_window closed
                 exec_lab touch /run/uos-discovery-window
+                both quiet --bind 41112
                 udp 151 directed reply > "$lab/direct"
                 udp 152 directed quiet
                 both quiet
@@ -493,8 +518,17 @@ jobs:
                 check_window open
                 both reply
                 cmp "$lab/direct" "$lab/a"
+                # Both clients just used 41112 for directed probes. Compare replies
+                # on that reused source port with the pure broadcast control 41111.
+                sleep 2
+                both reply --bind 41112 --observe-peer
+                cmp "$lab/direct" "$lab/a"
+                if command -v conntrack >/dev/null; then
+                  sudo ip netns exec uos-server conntrack -L -p udp 2>/dev/null | grep -E "sport=4111[12] |dport=4111[12] " | head -12 || true
+                fi
+                sleep 2
                 both quiet --malformed
-                udp 152 directed quiet
+                udp 152 directed quiet --bind 41115
                 window close
                 check_window closed
                 both quiet
@@ -508,12 +542,14 @@ jobs:
                 window open
                 check_window open
                 both reply
-                udp 151 directed quiet
+                udp 151 directed quiet --bind 41114
                 sleep 61
                 check_window closed
                 both quiet
                 window open
                 both reply
+                sleep 2
+                both reply --bind 41112 --observe-peer
                 window close
                 both quiet
                 ;;
@@ -534,7 +570,22 @@ jobs:
           test -z "$(d ps -aq)"
           echo "All UDP, HTTPS, identity and rollback checks finished."
           test "$broker_failed" = 0
-          echo "PASS from stock to the delivered image, cold recreation and rollback with the same five named volumes."
+          echo "PASS for $PROFILE across all four phases with the same five named volumes."
+          if [[ "$PROFILE" == wait-for-broker ]]; then
+            mkdir -p output
+            d image save "$IMAGE" | gzip -1 > output/unifi-os-server-amd64.tar.gz
+            (cd output && sha256sum unifi-os-server-amd64.tar.gz | tee SHA256SUMS)
+            printf '%s\n' "$GITHUB_SHA" "$IMAGE" "$EXPECTED" > output/BUILD.txt
+          fi
+      - name: Save the tested AMD64 derivative for review
+        if: matrix.profile == 'wait-for-broker'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: UniFi-OS-6.0.24-discovery-ready-amd64
+          path: output/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
       - name: Stop the isolated lab
         if: always()
         run: |
