@@ -326,8 +326,8 @@ if [ -n "${UOS_SYSTEM_IP+1}" ]; then
     chown unifi:unifi "$UNIFI_SYSTEM_PROPERTIES"
 fi
 
-# Optional shared discovery on a Docker bridge. Use the loader for this
-# service only. Leave custom launches and unsupported packages untouched.
+# Set up reflection handling with shared discovery. Only the discovery
+# client loads this library, and it redirects probes only in an open window.
 configure_discovery_loop() {
     local loader vendor config override path
     local unit=uos-discovery-client.service
@@ -368,7 +368,7 @@ UNIT
     echo "Local handling enabled for the discovery client's shared-window broadcasts"
 }
 if [[ "$APP_MODEL" == UOSSERVER && "$APP_VERSION" == 6.0.24 &&
-      "${UOS_DISCOVERY_LOOPBACK:-}" == true && "${UOS_DISCOVERY_PROXY_WINDOW:-}" == true ]]; then
+      "${UOS_DISCOVERY_PROXY_WINDOW:-}" == true ]]; then
     configure_discovery_loop || echo "Keeping the original UniFi discovery launch" >&2
 fi
 

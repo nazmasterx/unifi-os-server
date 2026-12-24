@@ -64,7 +64,6 @@ udp:
 | UOS_MANAGEMENT_PORT | Published HTTPS port for those settings (default 11443) |
 | UOS_DISCOVERY_CIDRS | Trusted IPv4 sources for on-demand console replies (default empty) |
 | UOS_DISCOVERY_PROXY_WINDOW | Permit explicit 60-second discovery through the shared Docker gateway (default false) |
-| UOS_DISCOVERY_LOOPBACK | Keep the discovery client’s own limited broadcast probes inside the container during a shared window (default false) |
 | UOS_CLOUD_REPORT_OVERRIDE | Enable experimental Site Manager reporting (default false) |
 
 ### UOS_SYSTEM_IP
@@ -170,9 +169,9 @@ single private IPv4 default gateway on `eth0` outside any configured
 and 32 per window across all proxy clients. Announcements remain one-way.
 
 After the first admitted probe, `status` can show `(5/32 probes used)`.
-This counts probes accepted into the shared window, including any broadcasts
-from UniFi itself that Docker sends back to the container. A probe uses a
-slot even if no reply arrives. At `32/32` the window has no slots left.
+This counts accepted probes, including any that Docker reflects back to
+the container. A probe uses a slot even if no reply arrives. At `32/32`
+the window has no slots left.
 Checking status never resets the limits. If the current count is unavailable
 the command omits it. The private counter in `/run` stores only the window
 timestamp and count.
@@ -182,12 +181,13 @@ It cannot repair a failed host send or recover a hidden client IP. Remove
 the option and recreate the container to disable the feature. The Site
 Manager override below is independent.
 
-#### Keeping the console’s own probes out of the shared limit
+#### How shared discovery handles the console’s own broadcasts
 
-Docker may forward the console’s own broadcast probes back through the same
-gateway as a phone. To prevent this, add `UOS_DISCOVERY_LOOPBACK: "true"`
-alongside `UOS_DISCOVERY_PROXY_WINDOW: "true"` and recreate the container.
-This experimental option does not open a window or change the limits.
+Docker can return the console’s broadcasts through the same gateway as a
+phone. With `UOS_DISCOVERY_PROXY_WINDOW: "true"`, supported images
+automatically keep the console’s own discovery probes local while a
+shared window is open. No second setting is needed. On startup the
+window is closed and the console broadcasts normally.
 
 During an open shared window, including `open --direct`, the discovery
 client sends its two four-byte IPv4 probes for `255.255.255.255:10001`
@@ -201,7 +201,10 @@ On UniFi OS Server 6.0.24 with discovery client 6.0.9, the entrypoint
 uses a temporary systemd override under `/run` to load a small library
 only in `uos-discovery-client`. Unsupported versions, customised service
 launches or a failed setup check leave the original launch in place.
-Remove `UOS_DISCOVERY_LOOPBACK` and recreate the container to revert.
+In that case the console’s broadcasts can still use slots. The container
+logs `Keeping the original UniFi discovery launch` when setup falls back.
+Remove `UOS_DISCOVERY_PROXY_WINDOW` and recreate the container to restore
+the original launch and disable shared discovery.
 
 #### Clients that use both directed probes and broadcasts
 
@@ -260,8 +263,8 @@ upgrades. Omit the flag and recreate to disable it.
 No option guarantees that a client chooses a particular connection.
 Run `python3 test-management.py` and `node --test test-endpoint.cjs` on Linux
 with Perl and Node.js 24. Run `python3 test-discovery-loop.py` and
-`python3 test-loop-launch.py` with GCC and Bash to check the optional
-loopback path. Tests use fixtures and loopback sockets.
+`python3 test-loop-launch.py` with GCC and Bash to check automatic
+handling of reflected broadcasts. Tests use fixtures and loopback sockets.
 
 ## Ports
 

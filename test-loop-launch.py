@@ -59,7 +59,7 @@ fi""")
 
     def launch(self, **settings):
         env = dict(PATH=str(self.bin), APP_MODEL="UOSSERVER", APP_VERSION="6.0.24", ARCH="amd64",
-                   UOS_DISCOVERY_LOOPBACK="true", UOS_DISCOVERY_PROXY_WINDOW="true",
+                   UOS_DISCOVERY_PROXY_WINDOW="true",
                    CLIENT=str(self.client), LIB=str(self.lib), LOADER="ok", PROXY="ok", PACKAGE="6.0.9")
         env.update(settings)
         before = self.vendor.read_text()
@@ -70,7 +70,7 @@ fi""")
         self.assertEqual(self.vendor.read_text(), before)
         self.assertFalse(self.dropin.with_name(".uos-loop-new").exists())
 
-    def test_only_the_discovery_service_uses_the_loader(self):
+    def test_shared_discovery_alone_configures_only_the_discovery_client(self):
         # No cmp is installed in this fixture. The vendor unit is its own inode.
         for arch, loader in LOADERS.items():
             with self.subTest(arch=arch):
@@ -82,8 +82,9 @@ fi""")
                 self.dropin.unlink()
 
     def test_disabled_or_unsupported(self):
-        for settings in (dict(UOS_DISCOVERY_LOOPBACK=None), dict(UOS_DISCOVERY_PROXY_WINDOW=None),
-                         dict(UOS_DISCOVERY_LOOPBACK="false"), dict(UOS_DISCOVERY_PROXY_WINDOW="false"),
+        for settings in (dict(UOS_DISCOVERY_PROXY_WINDOW=None), dict(UOS_DISCOVERY_PROXY_WINDOW=""),
+                         dict(UOS_DISCOVERY_PROXY_WINDOW="false"), dict(UOS_DISCOVERY_PROXY_WINDOW="1"),
+                         dict(UOS_DISCOVERY_PROXY_WINDOW="TRUE"),
                          dict(APP_MODEL="OTHER"), dict(APP_VERSION="6.1"), dict(ARCH="other"),
                          dict(PACKAGE="6.0.10"), dict(PROXY="failed"), dict(LOADER="verify"),
                          dict(LOADER="list")):
@@ -93,6 +94,15 @@ fi""")
         self.lib.unlink()
         self.launch()
         self.assertFalse(self.dropin.exists())
+
+    def test_recreate_without_shared_discovery_uses_the_vendor_unit(self):
+        self.launch()
+        self.assertTrue(self.dropin.exists())
+        # Compose gives each boot a new /run tmpfs. Keep the same vendor files.
+        shutil.rmtree(self.root / "run")
+        self.launch(UOS_DISCOVERY_PROXY_WINDOW=None)
+        self.assertFalse(self.dropin.exists())
+        self.assertEqual(self.vendor.read_text(), self.stock)
 
     def test_modified_service_keeps_its_launch(self):
         for old, new in (("Type=simple", "Type=forking"), ("User=root", "User=unifi"),
