@@ -14,7 +14,7 @@ jobs:
       FLAVOUR: geminilake
       CPU: x86_64
       ARCH: amd64
-      REVISION: c42c9b8745858ede2dc5c682fbe4c41905ac0193
+      REVISION: af1359a9c3e97bdf67a2237703daa3b4a98e1e1b
     steps:
       # Reuse only the verified boot image from kernel44-lab.yml on this branch.
       - name: Restore the exact guest kernel from the paired lab
@@ -30,7 +30,7 @@ jobs:
           echo 'b31a20d7c7d630640c1bf855a4873365afe20e1dea3c7060e8b2982ec744ae58  out/guest.config' | sha256sum -c -
           sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-system-x86
-      - name: Verify the exact AMD64 archive from run 51589714302
+      - name: Verify the exact AMD64 archive from run 51591059385
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -38,12 +38,12 @@ jobs:
           test "$(uname -m)" = "$CPU"
           curl -fsSL --proto '=https' --retry 3 --max-time 240 -o release.zip \
             -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/17769479338/zip"
-          echo 'b78eb5f204901d1e09caaeca95e5486c8f4caaa492fc6bb22faa0a2f40fe9886  release.zip' | sha256sum -c -
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/17771305047/zip"
+          echo 'd47c1aee6ec445b3733078cbcd1c58bb81b3970a60d9302cae1ca53eba6b9f1d  release.zip' | sha256sum -c -
           unzip -q release.zip -d archive
           cd archive
-          echo '2e55d58bd07af67c8203db6f9caf16c9c996cd97ecfc3ea2127da52d2cec633a  unifi-os-server-amd64.tar.gz' | sha256sum -c -
-          test "$(tail -1 BUILD.txt)" = "unifi-os-server:6.0.24-discovery-c42c9b87"
+          echo 'd219cc8218cf5ed052e5a04b11c288daa0665bb6c33164b22a10f0cc33c9ab2a  unifi-os-server-amd64.tar.gz' | sha256sum -c -
+          test "$(tail -1 BUILD.txt)" = "unifi-os-server:6.0.24-discovery-af1359a9"
           test "$(head -1 BUILD.txt)" = "$REVISION"
           cat BUILD.txt
       - name: Verify the pinned Compose template, Docker 24.0.2 and Compose 2.20.1
@@ -283,7 +283,7 @@ jobs:
           s.pop("pids_limit", None)
           s.pop("networks", None)
           s["restart"] = "unless-stopped"
-          if phase not in ("plain", "reverted"):
+          if phase in ("strict","control"):
               s["extra_hosts"] = {"host.docker.internal":"127.0.0.1", "host.containers.internal":"host-gateway"}
           else:
               assert "host-gateway" in str(s["extra_hosts"])
@@ -399,13 +399,39 @@ jobs:
           phase=load
           d image load -q -i /lab/images.tar
           server=unifi-os-server
-          d image tag unifi-os-server:6.0.24-discovery-c42c9b87 lab/candidate:local
+          d image tag unifi-os-server:6.0.24-discovery-af1359a9 lab/candidate:local
           expected=$(d image inspect lab/candidate:local -f '{{.Id}}')
           echo "Loaded AMD64 archive $expected"
-          test "$expected" = sha256:67bd28c939fffbbfc241f7aaed47ab5510f31e7ad900af0db0bc1f163fe3f1f7
+          test "$expected" = sha256:96fe7d8b6369175913e4356917aa6843701dc9f1ae0e5d14b6c41488da972c90
           exec_lab() { d exec "$server" "$@"; }
           probe() { local id=$1; shift; client "$id" python3 mobile-client.py "$id" "$@"; }
           window() { exec_lab uos-discovery-proxy "$@"; }
+          check_core() {
+            local mode=$1
+            exec_lab test ! -e /run/systemd/system/uos-endpoint.service
+            exec_lab sh -ec '! ss -lnt | grep -q ":11012 "'
+            if [[ $mode == local ]]; then
+              exec_lab curl -fsS --noproxy '*' --max-time 4 -o /dev/null http://127.0.0.1:11002/interfaces
+              exec_lab awk '$2=="host.docker.internal" && $1!="127.0.0.1" {ok=1} END{exit !ok}' /etc/hosts
+            fi
+            d exec -i "$server" node24 - "$mode" <<'JS'
+          try {
+              const fs = require('node:fs');
+              const pid = require('node:child_process').execSync('systemctl show unifi-core -p MainPID --value').toString().trim();
+              const entry = fs.readFileSync('/proc/'+pid+'/environ','utf8').split('\0').find(v=>v.startsWith('NODE_CONFIG='));
+              const cfg = JSON.parse(entry.slice(12));
+              const actual = cfg.discovery.discoveryClientUrl;
+              const inside = actual==='http://127.0.0.1:11002';
+              const stock = /^http:\/\/host\.(docker|containers)\.internal:11002\/?$/.test(actual);
+              const portChanged = String(cfg.ports?.https)==='11443';
+              console.log('CORE local client',inside,'stock alias',stock,'published HTTPS override',portChanged);
+              if (portChanged || !(process.argv[2]==='local' ? inside : stock)) process.exit(1);
+          } catch {
+              console.error('Could not verify the Core discovery setting');
+              process.exit(1);
+          }
+          JS
+          }
           for phase in strict control shared plain reverted; do
             python3 configure.py "$phase"
             compose up -d --pull never --force-recreate
@@ -450,9 +476,12 @@ jobs:
             d logs "$server" 2>&1 | grep -Ei 'Local handling enabled|Keeping the original UniFi discovery launch|Setting APP_VERSION|Setting APP_MODEL' || true
             if exec_lab grep -Fq /usr/local/lib/uos-discovery-loop.so "/proc/$main/maps"; then
               [[ $phase == shared || $phase == plain ]]
+              check_core local
               echo "SCOPE automatic handling active in $phase without a secondary flag"
             else
               [[ $phase == strict || $phase == control || $phase == reverted ]]
+              exec_lab test ! -e /run/systemd/system/unifi-core.service.d/99-uos-lan-report.conf
+              check_core stock
               echo "SCOPE original launch verified in $phase"
             fi
             if [[ $phase == strict ]]; then
@@ -478,7 +507,6 @@ jobs:
             elif [[ $phase == plain ]]; then
               # Other clients and ports in this phase are kept separate from the 68-probe trace.
               exec_lab sh -ec 'test -z "${UOS_DISCOVERY_CIDRS+x}" && test -z "${UOS_MANAGEMENT_PORT+x}"'
-              exec_lab awk '$2=="host.docker.internal" && $1 != "127.0.0.1" {ok=1} END{exit !ok}' /etc/hosts
               if window open --direct; then echo 'direct mode opened without a CIDR'; exit 1; fi
               test "$(window status)" = closed
               probe 151 plainClosed 43400 broadcast/quiet | sed '/^MOBILE_DATA /d'
@@ -755,6 +783,8 @@ jobs:
           grep -q '^PASS shared ' serial.log
           grep -q '^PASS plain ' serial.log
           grep -q '^PASS reverted ' serial.log
+          test "$(grep -c '^CORE local client true stock alias false published HTTPS override false' serial.log)" -eq 2
+          test "$(grep -c '^CORE local client false stock alias true published HTTPS override false' serial.log)" -eq 3
           grep -q '^SCOPE minimal shared configuration' serial.log
           grep -q '^SCOPE vendor launch and broadcasts restored' serial.log
           sed -n 's/^MOBILE_DATA //p' serial.log > sessions.txt
@@ -771,7 +801,7 @@ jobs:
             echo "### Gemini Lake guest, Docker 24.0.2 and Compose 2.20.1"
             echo "Image built from $REVISION. No external NIC. Test clients on an internal switch."
             echo '~~~'
-            grep -E '^(Kernel |Driver |Engine |No AVX|Boot |Ready |Pinned |PASS |QUOTA |CONTROL |REFLECTION |RECOVERY |SCOPE |PATH )' serial.log
+            grep -E '^(Kernel |Driver |Engine |No AVX|Boot |Ready |Pinned |PASS |QUOTA |CORE |CONTROL |REFLECTION |RECOVERY |SCOPE |PATH )' serial.log
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Identify the synthetic guest trace
