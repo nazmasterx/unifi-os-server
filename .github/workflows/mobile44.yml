@@ -433,29 +433,116 @@ jobs:
               exec_lab rm -f /run/uos-discovery-window
               probe 151 strictClosed 42101 direct/quiet
             else
-              # Keep only UDP port and length diagnostics inside this sealed guest.
-              pid=$(d inspect -f '{{.State.Pid}}' "$server")
-              nsenter -t "$pid" -n tcpdump -i any -p -l -nn -q -tt -s 48 'udp and (port 10001 or port 10002)' >udp.log 2>summary.log &
-              monitor=$!
-              sleep 1
+              matrix() {
+                probe 151 broadcastAllowed 42200 broadcast/published
+                probe 152 broadcastExcluded 42200 broadcast/published
+                probe 151 mixedDirectFirst 42201 direct/published broadcast/translated
+                probe 151 mixedBroadcastFirst 42202 broadcast/published direct/published
+                probe 152 otherDirectFirst 42201 direct/quiet broadcast/translated
+                probe 152 otherBroadcastFirst 42202 broadcast/published direct/published
+                # Same device, different local port immediately after a directed flow.
+                probe 151 separateDirect 42203 direct/published
+                probe 151 freshBroadcast 42204 broadcast/published
+                if [[ $1 == split ]]; then
+                  window close
+                  sleep 1.2
+                  window open --direct
+                fi
+                probe 151 fixedDirectFirst 10001 direct/published broadcast/translated
+                probe 152 fixedBroadcastFirst 10001 broadcast/published direct/published
+              }
               window open
               probe 151 proxyDirectFirst 42300 direct/quiet broadcast/translated
               probe 151 proxyBroadcastFirst 42301 broadcast/published direct/published
               probe 151 proxyFreshSocket 42302 broadcast/published
               window close
+              # Keep only UDP port and length diagnostics inside this sealed guest.
+              pid=$(d inspect -f '{{.State.Pid}}' "$server")
+              nsenter -t "$pid" -n tcpdump -i any -p -l -nn -q -tt -s 48 'udp and (port 10001 or port 10002)' >udp.log 2>summary.log &
+              monitor=$!
               sleep 1.1
+              # Keep the original uninterrupted sequence, including the two identical
+              # client ports. Record all attempts, even those beyond the shared budget.
+              date +%s.%N >started
               window open --direct
-              probe 151 broadcastAllowed 42200 broadcast/published
-              probe 152 broadcastExcluded 42200 broadcast/published
-              probe 151 mixedDirectFirst 42201 direct/published broadcast/translated
-              probe 151 mixedBroadcastFirst 42202 broadcast/published direct/published
-              probe 152 otherDirectFirst 42201 direct/quiet broadcast/translated
-              probe 152 otherBroadcastFirst 42202 broadcast/published direct/published
-              # Same device, different local port immediately after a directed flow.
-              probe 151 separateDirect 42203 direct/published
-              probe 151 freshBroadcast 42204 broadcast/published
-              probe 151 fixedDirectFirst 10001 direct/published broadcast/translated
-              probe 152 fixedBroadcastFirst 10001 broadcast/published direct/published
+              {
+                matrix uninterrupted
+                probe 151 fillOne 43110 direct/published
+                probe 151 fillTwo 43111 direct/published
+                sleep 1.2
+                probe 151 exhausted 43119 direct/quiet
+              } >trial.log
+              window status | grep -F 'with trusted direct replies'
+              window close
+              sleep .5
+              kill -INT "$monitor"
+              wait "$monitor"
+              tail -4 summary.log
+              grep -F '0 packets dropped by kernel' summary.log
+              sed -n '/^PATH /s/^PATH /LOAD /p; /^MISSING /s/^MISSING /LIMIT /p' trial.log
+              cat > pressure-check.py <<'PY'
+          from pathlib import Path
+          from collections import Counter
+
+          # Account for every input and response at the container's network boundary.
+          # No packet data is used. Only directions, addresses, lengths and port numbers.
+          gateway = '172.18.0.1.'
+          container = '172.18.0.2.'
+          client = '192.0.2.151.'
+          untrusted = '192.0.2.152.'
+          traffic=[]
+          for row in Path('udp.log').read_text().splitlines():
+              cols=row.split()
+              if len(cols)<10 or cols[1]!='eth0' or cols[3]!='IP' or cols[7]!='UDP,':
+                  continue
+              t,d,src,dst,size=float(cols[0]),cols[2],cols[4],cols[6].rstrip(':'),int(cols[-1])
+              if t >= float(Path("started").read_text()):
+                  traffic.append((t,d,src,dst,size))
+
+          inputs=[]
+          outputs=[]
+          local=[]
+          returned=[]
+          for t,d,src,dst,size in traffic:
+              if d=='In' and dst==container+'10002' and size==4 and not src.startswith(untrusted):
+                  assert src.startswith((client,gateway)),src
+                  inputs.append((t,src))
+              if d=='Out' and src==container+'10002':
+                  assert size>4
+                  outputs.append((t,dst))
+              if d=='Out' and dst=='255.255.255.255.10001' and size==4:
+                  local.append((t,src))
+              if d=='In' and src==gateway+'10001' and dst.startswith(container) and size>4:
+                  returned.append((t,dst))
+          print('QUOTA eligible',len(inputs),'replies',len(outputs),'originated inside',len(local),'reflected replies',len(returned))
+          assert len(outputs)==32 and len(inputs)>=36
+          assert Counter(src for _,src in inputs[:32])==Counter(dst for _,dst in outputs)
+          assert outputs[-1][0] < inputs[32][0], 'a later probe got a slot ahead of an earlier one'
+          print('QUOTA first 32 requests answered, remaining probes received no reply')
+          for t,dst in returned:
+              assert any(src==dst and 0<=t-before<.1 for before,src in local)
+              assert any(src.startswith(gateway) and 0<=t-before<.1 for before,src in inputs[:32])
+              assert any(peer.startswith(gateway) and 0<=t-before<.1 for before,peer in outputs)
+          trial=Path('trial.log').read_text().splitlines()
+          delivered=sum(row.startswith("MOBILE_DATA ") and not row.endswith(" -") for row in trial)
+          assert sum(row.startswith("MOBILE_DATA ") for row in trial)==38
+          print('QUOTA external replies',delivered,'plus self replies',len(returned),'total',delivered+len(returned))
+          assert delivered+len(returned)==32
+          assert len(inputs)==36+len(local)
+          assert len(returned)==sum(t<inputs[32][0] for t,_ in local)
+          assert inputs[-1][0]-outputs[-1][0]>1
+          for i in (30,31,32,33):
+              print('QUOTA attempt',i,'from',inputs[i-1][1],'reply',i<=32)
+          PY
+              if python3 pressure-check.py; then echo 'QUOTA validated'; else grep 'eth0' udp.log; fi
+              window open --direct
+              probe 151 recovered 43119 direct/published | sed '/^MOBILE_DATA /d; s/^PATH /RECOVERY /'
+              window close
+              sleep 1.2
+              # Repeat the full client matrix with a separate window for fixed-port cases.
+              # This is the source for the Android replay. Any unexpected timeout fails CI.
+              window open --direct
+              matrix split
               window status | grep -F 'with trusted direct replies'
               window close
               probe 151 sharedClosed 42202 broadcast/quiet direct/quiet
@@ -467,13 +554,6 @@ jobs:
                 probe 152 "repeatBroadcast$round" 10001 broadcast/published direct/published | grep -v '^MOBILE_DATA '
               done
               window close
-              kill -INT "$monitor" || true
-              wait "$monitor" || true
-              tail -4 summary.log
-              if test -s udp.log; then
-                echo "VM switch diagnostics (addresses, ports and lengths only)"
-                tail -135 udp.log
-              fi
             fi
             test "$(d inspect -f '{{.RestartCount}}' "$server")" = 0
             for unit in uos-discovery-forwarder rabbitmq-server; do
@@ -579,7 +659,7 @@ jobs:
             echo "### Gemini Lake guest, Docker 24.0.2 and Compose 2.20.1"
             echo "Image built from $REVISION. No external NIC. Test clients on an internal switch."
             echo '~~~'
-            grep -E '^(Kernel |Driver |Engine |No AVX|Boot |Ready |Pinned |PASS |PATH )' serial.log
+            grep -E '^(Kernel |Driver |Engine |No AVX|Boot |Ready |Pinned |PASS |QUOTA |RECOVERY |PATH )' serial.log
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Identify the synthetic guest trace
@@ -972,8 +1052,9 @@ jobs:
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Enforce zero missed responses across the original matrix and fixed-port repetitions
+      - name: Enforce zero missed responses below the limit and in all fixed-port repeats
         if: always()
         run: |
+          grep -q "^QUOTA validated$" serial.log
           test -e missing.log
           if test -s missing.log; then cat missing.log; exit 1; fi
