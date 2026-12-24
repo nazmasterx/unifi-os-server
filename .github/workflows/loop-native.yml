@@ -17,7 +17,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 22
     env:
-      PR: c42c9b8745858ede2dc5c682fbe4c41905ac0193
+      PR: af1359a9c3e97bdf67a2237703daa3b4a98e1e1b
       ARCH: ${{ matrix.arch }}
       CPU: ${{ matrix.cpu }}
     steps:
@@ -219,6 +219,33 @@ jobs:
           echo "Verified stock Docker 24.0.2 UDP proxy and one bridged UniFi container"
 
           exec_lab sh -ec 'test -z "${UOS_DISCOVERY_LOOPBACK+x}" && test "$UOS_DISCOVERY_PROXY_WINDOW" = true'
+          check_core() {
+            local mode=$1
+            exec_lab test ! -e /run/systemd/system/uos-endpoint.service
+            exec_lab sh -ec '! ss -lnt | grep -q ":11012 "'
+            if [[ $mode == local ]]; then
+              exec_lab curl -fsS --noproxy '*' --max-time 4 -o /dev/null http://127.0.0.1:11002/interfaces
+              exec_lab awk '$2=="host.docker.internal" && $1!="127.0.0.1" {ok=1} END{exit !ok}' /etc/hosts
+            fi
+            d exec -i "$server" node24 - "$mode" <<'JS'
+          try {
+              const fs = require('node:fs');
+              const pid = require('node:child_process').execSync('systemctl show unifi-core -p MainPID --value').toString().trim();
+              const entry = fs.readFileSync('/proc/'+pid+'/environ','utf8').split('\0').find(v=>v.startsWith('NODE_CONFIG='));
+              const cfg = JSON.parse(entry.slice(12));
+              const actual = cfg.discovery.discoveryClientUrl;
+              const inside = actual==='http://127.0.0.1:11002';
+              const stock = /^http:\/\/host\.(docker|containers)\.internal:11002\/?$/.test(actual);
+              const portChanged = String(cfg.ports?.https)==='11443';
+              console.log('CORE local client',inside,'stock alias',stock,'published HTTPS override',portChanged);
+              if (portChanged || !(process.argv[2]==='local' ? inside : stock)) process.exit(1);
+          } catch {
+              console.error('Could not verify the Core discovery setting');
+              process.exit(1);
+          }
+          JS
+          }
+          check_core local
           check_scope() {
             local unit main
             for unit in uos-discovery-client uos-discovery-forwarder unifi-core; do
