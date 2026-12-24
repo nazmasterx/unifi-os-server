@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        flavour: [upstream]
+        flavour: [geminilake]
     env:
       FLAVOUR: ${{ matrix.flavour }}
       CPU: x86_64
@@ -34,7 +34,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: out
-          key: kernel44-${{ matrix.flavour }}-${{ matrix.flavour == 'upstream' && '895c0eed289ee26c23' || 'vmnet-cg1-02' }}
+          key: kernel44-${{ matrix.flavour }}-${{ matrix.flavour == 'upstream' && '895c0eed289ee26c23' || 'vmnet-cg1-03' }}
       - name: Restore the checksum-pinned vendor archive
         if: matrix.flavour == 'geminilake' && steps.kernel.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
@@ -158,11 +158,25 @@ jobs:
               cat "$out/controllers.txt"
               sed -i -E '/CONFIG_(CGROUP|CFS_|MEMCG|BLK_CGROUP|BLK_DEV_THROTTLING)/d' "$seed"
               cat "$out/controllers.txt" >> "$seed"
+              # Run the two published vendor code paths on virtual hardware.
+              # Their Kconfig entries are nested under the physical NAS menu,
+              # which also pulls in drivers unavailable in the source archive.
+              # Add defaults for this VM only. Leave vendor C sources unchanged.
+              for sym in SYNO_NF_NAT_WORKAROUND SYNO_CGROUP_SKIP_MEMCG; do
+                  grep -Fx "CONFIG_$sym=y" synoconfigs/geminilake
+                  printf '\nconfig %s\n\tdef_bool y\n' "$sym" >> Kconfig
+              done
+              grep -nEr -A10 -B2 --include='*.c' --include='*.h' 'CONFIG_SYNO_(NF_NAT_WORKAROUND|CGROUP_SKIP_MEMCG)' net kernel include mm | head -130 || true
               # Boot from a block device. No DSM ramdisk is used.
               KCONFIG_ALLCONFIG="$seed" "${build[@]}" alldefconfig
-              grep '^CONFIG_SYNO' .config | head -30 || true
+              grep -Fx CONFIG_SYNO_NF_NAT_WORKAROUND=y .config
+              grep -Fx CONFIG_SYNO_CGROUP_SKIP_MEMCG=y .config
               grep -E 'CONFIG_(SYNO.*(CGROUP|CONNTRACK|IPTABLE|MEMCG|DOCKER)|CGROUP|CFS_|MEMCG|BLK_CGROUP|BLK_DEV_THROTTLING)' .config > "$out/resolved.txt"
-              diff -u "$out/controllers.txt" "$out/resolved.txt" || true
+              for file in controllers resolved; do
+                 grep -v 'SYNO_DOCKERX64' "$out/$file.txt" | sort > "$out/$file.sorted"
+              done
+              diff -u "$out/controllers.sorted" "$out/resolved.sorted"
+              echo 'All selected cgroup options match the Gemini Lake profile.' 
           else
               KCONFIG_ALLCONFIG="$seed" "${build[@]}" alldefconfig
           fi
@@ -200,7 +214,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: out
-          key: kernel44-${{ matrix.flavour }}-${{ matrix.flavour == 'upstream' && '895c0eed289ee26c23' || 'vmnet-cg1-02' }}
+          key: kernel44-${{ matrix.flavour }}-${{ matrix.flavour == 'upstream' && '895c0eed289ee26c23' || 'vmnet-cg1-03' }}
       - name: Preserve kernel provenance and the effective configuration
         if: always() && hashFiles('out/*.config') != ''
         uses: actions/upload-artifact@v4
@@ -954,6 +968,9 @@ jobs:
           uname -r
           systemctl --version
           nproc
+          if [[ "$(uname -r)" == 4.4.302+ ]]; then
+            zcat /proc/config.gz | grep -E '^CONFIG_(SYNO_NF_NAT_WORKAROUND|SYNO_CGROUP_SKIP_MEMCG|CGROUPS|CGROUP_DEVICE|MEMCG|CGROUP_CPUACCT|BLK_CGROUP)='
+          fi
           grep -m1 'model name' /proc/cpuinfo || true
           if grep -qw avx /proc/cpuinfo; then
             echo "Unexpected AVX support"
@@ -1011,6 +1028,11 @@ jobs:
             -kernel out/bzImage -append "$cmdline" -pidfile vm.pid -nic none -display none -monitor none -serial stdio \
             -device virtio-rng-pci -drive file=lab.raw,format=raw,if=virtio -no-reboot 2>&1 | \
             stdbuf -oL tr -d '\r' | tee serial.log | sed -u 's/^/guest | /'
+          if [[ "$FLAVOUR" == geminilake ]]; then
+            grep -Fxq 'Kernel 4.4.302+ cgroups 1' serial.log
+            grep -Fxq 'CONFIG_SYNO_NF_NAT_WORKAROUND=y' serial.log
+            grep -Fxq 'CONFIG_SYNO_CGROUP_SKIP_MEMCG=y' serial.log
+          fi
           grep -Fxq 'UOS_GUEST_RESULT=0' serial.log
           grep -Fxq 'PASS for amd64 across all five boots with the same five named volumes.' serial.log
           grep -Eq '^Kernel 4\.4\.302[^ ]* cgroups 1$' serial.log
