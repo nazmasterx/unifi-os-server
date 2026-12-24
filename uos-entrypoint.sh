@@ -201,7 +201,7 @@ Description=Forward UniFi device discovery to the UniFi OS discovery client
 After=uos-discovery-client.service
 
 [Service]
-PassEnvironment=UOS_MANAGEMENT_IP UOS_MANAGEMENT_PORT UOS_DISCOVERY_CIDRS
+PassEnvironment=UOS_MANAGEMENT_IP UOS_MANAGEMENT_PORT UOS_DISCOVERY_CIDRS UOS_DISCOVERY_PROXY_WINDOW
 ExecStart=/usr/local/sbin/uos-discovery-forwarder
 Restart=always
 RestartSec=5
