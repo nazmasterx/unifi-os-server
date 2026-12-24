@@ -251,11 +251,19 @@ jobs:
           check_window closed
           both quiet
           udp directed 192.0.2.2 quiet
+          window open
+          exec_lab systemctl restart uos-discovery-forwarder
+          for attempt in {1..12}; do
+            if [[ "$(window status)" == closed ]]; then break; fi
+            sleep 1
+          done
+          check_window closed
+          both quiet
           exec_lab test ! -e /run/uos-discovery-window
           test -z "$(sudo ip -n uos-server route show default)"
           exec_lab systemctl is-system-running --quiet
           web 192.0.2.2
-          echo "Manual close, 60s expiry and published endpoint checks passed"
+          echo "Manual close, 60s expiry, service restart and published endpoint checks passed"
           if [[ "$ARCH" == amd64 ]]; then
             # Export only the built image, never a running container or volume.
             mkdir -p output
