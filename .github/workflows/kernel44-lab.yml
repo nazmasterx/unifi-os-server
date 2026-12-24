@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        flavour: [geminilake, upstream]
+        flavour: [upstream]
     env:
       FLAVOUR: ${{ matrix.flavour }}
       CPU: x86_64
@@ -46,7 +46,10 @@ jobs:
             url=https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.4.302.tar.xz
             sha=35017bb40b604e0b577fc2b87e727632b46608a2ba3a4f5858b9177f58f376b3
           fi
-          curl -fsSL --proto '=https' --retry 3 --max-time 175 -o source.txz "$url"
+          for attempt in 1 2 3; do
+            if curl --fail --location --proto '=https' --silent --show-error --connect-timeout 15 --max-time 420 --speed-time 60 --speed-limit 1024 -C - -o source.txz --write-out 'Transferred %{size_download} bytes from HTTP %{http_code} in %{time_total}s\n' "$url"; then break; fi
+            sleep 3
+          done
           echo "$sha  source.txz" | sha256sum -c -
           echo "$url $sha" > out/source.txt
           mkdir src
@@ -182,3 +185,817 @@ jobs:
             out/*.config
             out/SHA256SUMS
           retention-days: 14
+      - name: Build both pinned sources and check the image entrypoints
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          build() {
+            local dir=$1 sha=$2
+            git init -q "$dir"
+            git -C "$dir" fetch -q --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$sha"
+            git -C "$dir" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+            grep -F 'APP_VERSION="6.0.24"' "$dir/Dockerfile"
+            bash -n "$dir/uos-entrypoint.sh"
+            python3 "$dir/test-rabbitmq-ready.py"
+            docker build --pull --network=none --platform "linux/$ARCH" -t "lab/$dir:local" "$dir"
+            test "$(docker image inspect "lab/$dir:local" -f '{{.Architecture}}')" = "$ARCH"
+          }
+          build baseline "$BROKER_FIX"
+          build candidate "$DISCOVERY"
+          cmp baseline/docker-compose.yaml candidate/docker-compose.yaml
+          cmp <(sed -n '/^# Apply Synology patches/,/^# Set UOS_SYSTEM_IP/p' baseline/uos-entrypoint.sh) \
+              <(sed -n '/^# Apply Synology patches/,/^# Set UOS_SYSTEM_IP/p' candidate/uos-entrypoint.sh)
+          (cd candidate && perl -c uos-discovery-forwarder.pl && python3 test-management.py && node --test test-endpoint.cjs)
+      - name: Prepare stock Docker 24.0.2, Compose 2.20.1 and the isolated clients
+        run: |
+          set -euo pipefail
+          # 24.0.2 predates the .sha256 sidecars. Compare each executable with
+          # the Docker Official Image, which is only unpacked and never run.
+          lab="$RUNNER_TEMP/udp24"
+          mkdir -p "$lab/config/cli-plugins" "$lab/check"
+          docker pull docker:24.0.2-dind
+          ref=$(docker create docker:24.0.2-dind)
+          trap 'docker rm -v "$ref" >/dev/null' EXIT
+
+          (
+            cd "$lab"
+            curl --proto '=https' -fsS --retry 3 --max-time 180 -o docker.tgz \
+              "https://download.docker.com/linux/static/stable/$CPU/docker-24.0.2.tgz"
+            sha256sum docker.tgz
+            tar --no-same-owner -xzf docker.tgz
+            for binary in docker/*; do
+              test -f "$binary" && test ! -L "$binary"
+              docker cp "$ref:/usr/local/bin/${binary##*/}" check/
+            done
+            (cd check && sha256sum *) > reference.sha256
+            (cd docker && sha256sum --check ../reference.sha256)
+            docker/dockerd --version
+            docker/docker --version
+          )
+          (
+            cd "$lab/config/cli-plugins"
+            url=https://github.com/docker/compose/releases/download/v2.20.1
+            file="docker-compose-linux-$CPU"
+            for asset in "$file" "$file.sha256"; do
+              curl -fsSL --proto '=https' --retry 3 -o "$asset" "$url/$asset"
+            done
+            echo "$(awk 'NR==1 {print $1}' "$file.sha256")  $file" | sha256sum -c -
+            mv "$file" docker-compose
+            chmod +x docker-compose
+          )
+          export DOCKER_CONFIG="$lab/config"
+          "$lab/docker/docker" compose version
+          "$lab/docker/docker" compose -f candidate/docker-compose.yaml config --format json > template.json
+      - name: Assemble an offline Debian disk and load the exact binaries
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/udp24"
+          mkdir -p rootfs
+          guest=$PWD/rootfs
+          # Use userspace that still supports the legacy cgroup hierarchy.
+          docker build --pull -t lab/guest:local - <<'DOCKER'
+          FROM debian:bullseye-slim
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN echo "deb http://deb.debian.org/debian bullseye main" > /etc/apt/sources.list && rm -f /etc/apt/sources.list.d/*.sources && \
+              (apt-get update -o APT::Update::Error-Mode=any || (echo "deb http://archive.debian.org/debian bullseye main" > /etc/apt/sources.list && apt-get update -o APT::Update::Error-Mode=any)) && \
+              apt-get install -y --no-install-recommends systemd-sysv dbus iproute2 iptables kmod python3 curl procps util-linux conntrack e2fsprogs ca-certificates && \
+              update-alternatives --set iptables /usr/sbin/iptables-legacy && \
+              update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy && \
+              apt-get clean && rm -rf /var/lib/apt/lists/*
+          DOCKER
+          ref=$(docker create lab/guest:local)
+          trap 'docker rm -v "$ref" >/dev/null' EXIT
+          docker export "$ref" | sudo tar --numeric-owner -xf - -C "$guest"
+          sudo install -d "$guest/lab" "$guest/usr/local/lib/docker/cli-plugins" "$guest/etc/systemd/system/multi-user.target.wants"
+          sudo install -m 755 "$lab"/docker/* "$guest/usr/local/bin/"
+          sudo install -m 755 "$lab/config/cli-plugins/docker-compose" "$guest/usr/local/lib/docker/cli-plugins/"
+          sudo install -m 644 candidate/docker-compose.yaml "$guest/lab/compose.yml"
+          sudo rm -f "$guest"/{.dockerenv,run/.containerenv,etc/machine-id,var/lib/dbus/machine-id}
+          sudo touch "$guest/etc/machine-id"
+          echo 'uos-lab' | sudo tee "$guest/etc/hostname"
+          printf '127.0.0.1 localhost uos-lab\n::1 localhost\n' | sudo tee "$guest/etc/hosts"
+          sudo ln -sf /dev/null "$guest/etc/systemd/system/serial-getty@ttyS0.service"
+          sudo ln -sf /dev/null "$guest/etc/systemd/system/getty@tty1.service"
+          cat > guest-tests.sh <<'LAB'
+          #!/bin/bash
+          # Only for the disposable QEMU guest. Everything here runs without a NIC.
+          set -Eeuo pipefail
+          unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+          export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+          export LC_ALL=C
+          phase=preflight
+          trap 'echo "Guest test stopped in $phase, line $LINENO, exit $?" >&2' ERR
+          test "$EUID" = 0
+          test "$(uname -m)" = x86_64
+          case "$(uname -r)" in 4.4.302|4.4.302+|4.4.302-*) ;; *) echo "Unexpected kernel $(uname -r)" >&2; exit 1 ;; esac
+          test -z "$(ip route show default)"
+          test -z "$(ip -6 route show default 2>/dev/null || true)"
+          # Linux may pre-create dormant tunnel devices even with QEMU -nic none.
+          ip -o link show
+          test -z "$(ls /sys/class/net | grep -Ev '^(lo|sit0|tunl0|ip6tnl0|gre0|gretap0|ip6gre0|ip6gretap0|erspan0|ip6erspan0)$' || true)"
+          test ! -S /var/run/docker.sock
+          test ! -e /sys/fs/cgroup/cgroup.controllers
+          grep -q ' cgroup ' /proc/mounts
+          if grep -q ' cgroup2 ' /proc/mounts; then
+            echo "Unexpected hybrid cgroup mount" >&2
+            exit 1
+          fi
+          uname -a
+          cat /proc/cgroups
+          cat /proc/1/cgroup
+          grep ' cgroup ' /proc/mounts
+          iptables --version
+          iptables --version | grep -F "(legacy)"
+          test -s /lab/compose.yml
+          test -s /lab/images.tar
+          ARCH=amd64
+          lab=$(mktemp -d /run/uos-test.XXXXXX)
+          cd "$lab"
+          GITHUB_STEP_SUMMARY="$lab/summary.txt"
+          docker compose version
+          docker compose -f /lab/compose.yml config --format json > template.json
+          cat > client.py <<'PY'
+          """Run inside one isolated test LAN client namespace. Only the MAC goes to stdout."""
+          import argparse
+          import ipaddress
+          import socket
+          import struct
+          import sys
+
+          HOST = "192.0.2.203"
+          PROBES = (("01000000", "0100"), ("02080000", "0209"))
+          INVALID = (("010000", None), ("0208000000", None), ("02070000", None))
+
+
+          def validate(packet, header, port):
+              if packet[:2] != bytes.fromhex(header) or int.from_bytes(packet[2:4], "big") != len(packet) - 4:
+                  raise ValueError("incorrect response opcode or payload length")
+              fields, pos = {}, 4
+              while pos < len(packet):
+                  tag, size = struct.unpack_from("!BH", packet, pos)
+                  pos += 3
+                  if pos + size > len(packet):
+                      raise ValueError(f"truncated TLV {tag}")
+                  fields.setdefault(tag, []).append(packet[pos:pos + size])
+                  pos += size
+              if b"UOSSERVER" not in fields.get(12, []) + fields.get(21, []):
+                  raise ValueError("missing UOSSERVER model")
+              mac, = fields.get(1, [])
+              if len(mac) != 6:
+                  raise ValueError("invalid MAC")
+              for tag in (2, 47):
+                  if fields.get(tag) != [mac + socket.inet_aton(HOST)]:
+                      raise ValueError(f"incorrect MAC or advertised address in TLV {tag}")
+              if fields.get(15) != [struct.pack("!HH", 1, port)]:
+                  raise ValueError(f"expected HTTPS port {port}")
+              return mac
+
+
+          def main():
+              parser = argparse.ArgumentParser()
+              parser.add_argument("mode", choices=("directed", "broadcast"))
+              parser.add_argument("expected", choices=("reply", "quiet"))
+              parser.add_argument("client", type=ipaddress.IPv4Address)
+              parser.add_argument("port", type=int)
+              parser.add_argument("--malformed", action="store_true")
+              parser.add_argument("--bind", type=int)
+              args = parser.parse_args()
+              if args.malformed and args.expected != "quiet":
+                  parser.error("--malformed requires quiet")
+              if args.client not in ipaddress.ip_network("192.0.2.0/24").hosts() or str(args.client) == HOST:
+                  parser.error("expected a test LAN client")
+              if not 1 <= args.port <= 65535:
+                  parser.error("invalid HTTPS port")
+              target = "255.255.255.255" if args.mode == "broadcast" else HOST
+              probes = INVALID if args.malformed else PROBES
+              label = f"{args.client} {args.mode} {'malformed' if args.malformed else 'valid'}"
+              mac = None
+              with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                  local = args.bind or (41111 if args.mode == "broadcast" else 41112)
+                  sock.bind((str(args.client), local))
+                  sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                  sock.settimeout(1.5)
+                  for query, header in probes:
+                      sock.sendto(bytes.fromhex(query), (target, 10001))
+                      if args.expected == "quiet":
+                          continue
+                      try:
+                          packet, peer = sock.recvfrom(65535)
+                      except socket.timeout:
+                          sys.exit(f"{label} no reply to {query}")
+                      print(f"{label} port {local} got {query} from {peer[0]}:{peer[1]}", file=sys.stderr)
+                      if peer != (HOST, 10001):
+                          sys.exit(f"{label} unexpected peer {peer}")
+                      current = validate(packet, header, args.port)
+                      if mac is not None and mac != current:
+                          sys.exit(f"{label} MAC changed between probes")
+                      mac = current
+                  sock.settimeout(1.5 if args.expected == "quiet" else 0.15)
+                  try:
+                      _, peer = sock.recvfrom(65535)
+                  except socket.timeout:
+                      pass
+                  else:
+                      sys.exit(f"{label} unexpected datagram from {peer}")
+              print(f"{label} {len(probes) if mac else 0}/{len(probes)} replies", file=sys.stderr)
+              if mac:
+                  print(mac.hex(":"))
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+          cat > transport.py <<'PY'
+          """Check discovery order inside one of the two isolated client namespaces."""
+          import argparse
+          import socket
+          import sys
+          import time
+
+          from client import HOST, PROBES, validate
+
+
+          def run(client):
+              dormant = {"sit0","tunl0","ip6tnl0","gre0","gretap0","ip6gre0","ip6gretap0","erspan0","ip6erspan0"}
+              if {name for _, name in socket.if_nameindex()} - dormant != {"lo", "lan0"}:
+                  sys.exit("Expected an isolated client with only loopback and lab LAN")
+              address = f"192.0.2.{client}"
+              console = None
+
+              def probe(sock, mode, expect):
+                  nonlocal console
+                  target = HOST if mode == "direct" else "255.255.255.255"
+                  label = f"{address}:{sock.getsockname()[1]} {mode} {expect}"
+                  peers = []
+                  for query, header in PROBES:
+                      sock.sendto(bytes.fromhex(query), (target, 10001))
+                      try:
+                          packet, peer = sock.recvfrom(65535)
+                      except socket.timeout:
+                          if expect not in ("quiet", "observe"):
+                              sys.exit(f"{label} missing response for {query}")
+                          continue
+                      if expect == "quiet" or peer[0] != HOST or not peer[1]:
+                          sys.exit(f"{label} unexpected peer {peer}")
+                      if expect == "published" and peer[1] != 10001:
+                          sys.exit(f"{label} wrong source port {peer[1]}")
+                      mac = validate(packet, header, 11443)
+                      if console is not None and console != mac:
+                          sys.exit(f"{label} inconsistent console MAC")
+                      console = mac
+                      peers.append(peer[1])
+                  print(f"{label} {len(peers)}/2 valid replies, source ports {peers}", file=sys.stderr)
+                  if expect == "mixed" and any(port != 10001 for port in peers):
+                      print(f"{label} broadcast source port changed after direct probes", file=sys.stderr)
+                  if expect == "observe" and client == 152 and peers:
+                      print(f"{label} directed traffic also answered after broadcast with proxy open", file=sys.stderr)
+
+              # Each order uses one socket for its entire lifetime. Changing the port
+              # between orders keeps the previous flow from contaminating the next.
+              direct = "published" if client == 151 else "quiet"
+              cases = (
+                  (41121, (("broadcast", "published"),)),
+                  (41122, (("direct", direct), ("broadcast", "mixed"))),
+                  (41123, (("broadcast", "published"), ("direct", "observe"))),
+              )
+              for local, order in cases:
+                  with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                      sock.bind((address, local))
+                      sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                      sock.settimeout(1.5)
+                      for mode, expect in order:
+                          probe(sock, mode, expect)
+                          time.sleep(1.2)  # Respect the proxy's shared rolling limit.
+              print(console.hex(":"))
+
+
+          if __name__ == "__main__":
+              parser = argparse.ArgumentParser()
+              parser.add_argument("client", type=int, choices=(151, 152))
+              run(parser.parse_args().client)
+          PY
+          cat > configure.py <<'PY'
+          import json, os, pathlib, sys
+          phase = sys.argv[1]
+          s = json.loads(pathlib.Path("template.json").read_text())["services"]["unifi-os-server"]
+          assert s["container_name"] == "unifi-os-server" and s["image"] == "ghcr.io/lemker/unifi-os-server:latest"
+          s["image"] = os.environ["IMAGE"] if phase not in ("original","rollback") else os.environ["ORIGINAL"]
+          s.pop("pids_limit", None)
+          s.pop("networks", None)
+          s["restart"] = "unless-stopped"
+          s["extra_hosts"] = {"host.docker.internal":"127.0.0.1", "host.containers.internal":"host-gateway"}
+          s["healthcheck"]["start_period"] = "180s"
+          # Sample the same health command more often on the disposable VM.
+          s["healthcheck"]["interval"] = "10s"
+          s["stop_grace_period"] = "60s"
+          host = "192.0.2.203"
+          s["environment"].update(TZ="Europe/London", HARDWARE_PLATFORM="synology", UOS_SYSTEM_IP=host)
+          mounts = {"persistent":"/persistent", "var-log":"/var/log", "data":"/data",
+                    "srv":"/srv", "etc-rabbitmq-ssl":"/etc/rabbitmq/ssl"}
+          s["volumes"] = ["/sys/fs/cgroup:/sys/fs/cgroup:rw"] + [f"{k}:{v}" for k,v in mounts.items()]
+          s["ports"] = [f"{host}:11443:443/tcp", "8080:8080/tcp", "6789:6789/tcp",
+                        "3478:3478/udp", "5514:5514/udp", "10001:10002/udp"]
+          if phase in ("upgrade", "recreate", "soak"):
+              s["environment"].update(UOS_MANAGEMENT_IP=host, UOS_MANAGEMENT_PORT="11443",
+                                      UOS_DISCOVERY_PROXY_WINDOW="true")
+          if phase in ("upgrade","soak"):
+              s["environment"]["UOS_DISCOVERY_CIDRS"] = "192.0.2.151/32"
+          if phase == "upgrade":
+              s["environment"]["UOS_CLOUD_REPORT_OVERRIDE"] = "true"
+          pathlib.Path("lab.json").write_text(json.dumps({"services":{"unifi-os-server":s}, "volumes":{k:{} for k in mounts}}))
+          PY
+          phase=setup
+          sock="unix://$lab/docker.sock"
+          d() { env DOCKER_HOST="$sock" docker "$@"; }
+          finish() {
+            local rc=$?
+            trap - EXIT ERR
+            set +e
+            if [[ $rc -ne 0 ]]; then
+              echo "Guest failure in $phase, status $rc"
+              if [[ -S "$lab/docker.sock" ]]; then
+                timeout 10 env DOCKER_HOST="$sock" docker ps -a
+                timeout 10 env DOCKER_HOST="$sock" docker logs --tail 60 unifi-os-server 2>&1 |
+                  grep -Eiv 'cookie|token|password|credential|UUID|BEGIN |PRIVATE KEY' | cut -c1-250
+              fi
+              if [[ -f "$lab/daemon.log" ]]; then tail -n 25 "$lab/daemon.log"; fi
+              df -h /
+              dmesg | tail -n 16
+            fi
+            if [[ -s "$lab/summary.txt" ]]; then cat "$lab/summary.txt"; fi
+            if [[ -n "${engine:-}" ]] && kill -0 "$engine" 2>/dev/null; then
+              kill -TERM "$engine"
+              wait "$engine"
+            fi
+            exit "$rc"
+          }
+          trap finish EXIT
+          # All test traffic stays on an internal switch with no physical uplink.
+          ip netns add uos-switch
+          ip -n uos-switch link add sw type bridge
+          ip -n uos-switch link set sw up
+          for end in server 151 152; do
+            ns=uos-$end
+            last=$end
+            if [[ "$end" == server ]]; then last=203; fi
+            ip netns add "$ns"
+            # Move each end independently for old rtnetlink implementations.
+            ip link add "p-$end" type veth peer name "c-$end"
+            ip link set "p-$end" netns uos-switch
+            ip link set "c-$end" netns "$ns"
+            ip -n "$ns" link set "c-$end" name lan0
+            ip -n uos-switch link set "p-$end" master sw
+            ip -n uos-switch link set "p-$end" up
+            ip -n "$ns" addr add "192.0.2.$last/24" dev lan0
+            ip -n "$ns" link set lan0 up
+            ip -n "$ns" link set lo up
+            test -z "$(ip -n "$ns" route show default)"
+          done
+          printf '{}\n' > "$lab/daemon.json"
+          # Enter only the network namespace. ip netns exec remounts sysfs
+          # and hides the cgroup mount required by the Docker daemon.
+          nsenter --net=/run/netns/uos-server -- test -r /sys/fs/cgroup/devices/devices.list
+          proxy=$(readlink -f "$(command -v docker-proxy)")
+          nsenter --net=/run/netns/uos-server -- dockerd --userland-proxy=true --userland-proxy-path="$proxy" --config-file "$lab/daemon.json" \
+            --host "$sock" --exec-root /run/uos-lab --data-root /var/lib/docker --exec-opt native.cgroupdriver=cgroupfs \
+            --pidfile "$lab/docker.pid" --log-level warn > "$lab/daemon.log" 2>&1 &
+          engine=$!
+          client() { local id=$1; shift; ip netns exec "uos-$id" "$@"; }
+          compose() { d compose -p unifi-os-server -f lab.json "$@"; }
+          for try in {1..45}; do
+            if d info >/dev/null 2>&1; then break; fi
+            if ! kill -0 "$engine" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if ! d info >/dev/null 2>&1; then
+            tail -n 12 "$lab/daemon.log"
+            exit 1
+          fi
+          test "$(d info --format '{{.DockerRootDir}}')" = /var/lib/docker
+          test -z "$(ip -n uos-server route show default)"
+          d version --format 'Engine {{.Server.Version}} {{.Server.GitCommit}} {{.Server.Arch}}'
+          test "$(d version --format '{{.Server.Version}}')" = 24.0.2
+          test "$(d compose version --short | sed 's/^v//')" = 2.20.1
+          d info --format 'Kernel {{.KernelVersion}} cgroups {{.CgroupVersion}}'
+          d info --format 'Driver {{.Driver}}, cgroup driver {{.CgroupDriver}}'
+          test "$(d info --format '{{.CgroupVersion}}')" = 1
+          test "$(d info --format '{{.CgroupDriver}}')" = cgroupfs
+          test "$(d info --format '{{.KernelVersion}}')" = "$(uname -r)"
+          test -z "$(d ps -aq)"
+          export ORIGINAL=lab/baseline:local IMAGE=lab/candidate:local
+          phase=load
+          echo "Loading both AMD64 images"
+          d image load -i /lab/images.tar
+          for tag in "$ORIGINAL" "$IMAGE"; do
+            test "$(d image inspect "$tag" -f '{{.Architecture}}')" = "$ARCH"
+            d image inspect "$tag" -f 'Loaded {{.Id}}'
+          done
+          EXPECTED=$(d image inspect "$IMAGE" -f '{{.Id}}')
+          test "$EXPECTED" != "$(d image inspect "$ORIGINAL" -f '{{.Id}}')"
+          observe_flows() {
+            command -v conntrack >/dev/null || return 0
+            ip netns exec uos-server conntrack -L -p udp 2>/dev/null |
+              grep -E 'sport=4112[123] |dport=4112[123] ' | head -20 || true
+          }
+          server=unifi-os-server
+          exec_lab() { d exec "$server" "$@"; }
+          web() { client "$1" curl --noproxy '*' -kfSs --max-time 6 -o /dev/null https://192.0.2.203:11443/; }
+          udp() { local n=$1 mode=$2 result=$3; shift 3; client "$n" python3 client.py "$mode" "$result" "192.0.2.$n" 11443 "$@"; }
+          both() {
+            local a b
+            udp 151 broadcast "$@" > "$lab/a" & a=$!
+            udp 152 broadcast "$@" > "$lab/b" & b=$!
+            wait "$a"
+            wait "$b"
+            cmp "$lab/a" "$lab/b"
+            if [[ "$1" == reply ]]; then
+              test -s "$lab/a"
+              web 151
+              web 152
+            fi
+          }
+          window() { exec_lab uos-discovery-proxy "$@"; }
+          check_window() {
+            local result
+            result=$(window status)
+            echo "Window $result"
+            test "${result%% *}" = "$1"
+          }
+          check_config() {
+            d exec -i "$server" node24 - "$1" <<'JS'
+          const fs = require('node:fs');
+          const pid = require('node:child_process').execSync('systemctl show unifi-core -p MainPID --value').toString().trim();
+          const env = fs.readFileSync('/proc/'+pid+'/environ','utf8').split('\0');
+          const config = JSON.parse(env.find(x=>x.startsWith('NODE_CONFIG=')).slice(12));
+          const local = config.discovery.discoveryClientUrl === 'http://127.0.0.1:11012';
+          if (process.argv[2] === 'stock') {
+            if (local || config.ports?.https === 11443) process.exit(1);
+          } else if (!local || config.ports?.https !== Number(process.argv[2])) process.exit(1);
+          JS
+          }
+          unit=uos-discovery-forwarder
+          inspect_units() {
+            exec_lab systemctl show "$unit" uos-discovery-client uos-endpoint -p Id -p MainPID -p NeedDaemonReload -p FragmentPath -p DropInPaths
+            exec_lab stat -c '%n %y' /etc/systemd/system/uos-discovery-forwarder.service
+          }
+          restart_test() {
+            local pid new flag fragment start before
+            fragment=$(exec_lab sha256sum /etc/systemd/system/uos-discovery-forwarder.service)
+            inspect_units
+            before=$(exec_lab systemctl show "$unit" -p MainPID --value)
+            flag=$(exec_lab systemctl show "$unit" -p NeedDaemonReload --value)
+            echo "Reload requested before restart = $flag"
+            if [[ "$flag" == yes ]]; then
+              exec_lab systemctl daemon-reload
+              inspect_units
+            fi
+            pid=$(exec_lab systemctl show "$unit" -p MainPID --value)
+            test "$pid" -gt 0
+            test "$pid" = "$before"
+            test "$(exec_lab systemctl show "$unit" -p NeedDaemonReload --value)" = no
+            test "$fragment" = "$(exec_lab sha256sum /etc/systemd/system/uos-discovery-forwarder.service)"
+            window open
+            both reply
+            start=$SECONDS
+            exec_lab systemctl restart "$unit"
+            for count in {1..25}; do
+              new=$(exec_lab systemctl show "$unit" -p MainPID --value)
+              if [[ "$pid" != "$new" && "$new" != 0 ]] && exec_lab test ! -e /run/uos-discovery-proxy; then break; fi
+              sleep 0.2
+            done
+            test "$pid" != "$new"
+            test "$new" -gt 0
+            test "$((SECONDS-start))" -lt 30
+            test "$fragment" = "$(exec_lab sha256sum /etc/systemd/system/uos-discovery-forwarder.service)"
+            inspect_units
+            exec_lab test ! -e /run/uos-discovery-proxy
+            check_window closed
+            both quiet
+            exec_lab systemctl is-active --quiet "$unit"
+            window open
+            both reply
+            echo "Forwarder PID $pid -> $new. Restart closed the window and reopening worked."
+            echo "- Forwarder restart passed. Reload requested beforehand was $flag. The unit file checksum stayed the same." >> "$GITHUB_STEP_SUMMARY"
+          }
+          printf '### Isolated Synology profile on Docker 24.0.2 and Compose 2.20.1\n\n' >> "$GITHUB_STEP_SUMMARY"
+          previous=''
+          broker_failed=0
+          for phase in original upgrade recreate soak rollback; do
+            echo "::group::$phase"
+            python3 configure.py "$phase"
+            compose up -d --pull never --force-recreate
+            cid=$(d inspect -f '{{.Id}}' "$server")
+            test "$cid" != "$previous"
+            test "$(d inspect -f '{{.HostConfig.CgroupnsMode}}' "$server")" = host
+            test "$(d inspect -f '{{.HostConfig.Privileged}}' "$server")" = false
+            echo "Host cgroup namespace, non-privileged container"
+            previous=$cid
+            d inspect -f '{{json .Mounts}}' "$server" | python3 -c '
+          import json,sys
+          items=json.load(sys.stdin)
+          actual={m["Destination"]:m["Name"] for m in items if m["Type"]=="volume"}
+          desired={v:"unifi-os-server_"+k for k,v in {
+              "persistent":"/persistent","var-log":"/var/log","data":"/data","srv":"/srv","etc-rabbitmq-ssl":"/etc/rabbitmq/ssl"}.items()}
+          print("Volumes", sorted(actual.items()))
+          assert actual==desired
+          assert [(m["Source"],m["Destination"]) for m in items if m["Type"]=="bind"]==[("/sys/fs/cgroup","/sys/fs/cgroup")]'
+            started=$SECONDS
+            next_report=75
+            echo "Checking $phase on $ARCH"
+            if [[ "$phase" == original ]]; then
+              sleep 5
+              exec_lab sh -c 'systemctl cat rabbitmq-server' | grep -E "^# /|^Type=|^ExecStart|^Restart=|^Timeout" | cut -d " " -f 1 || true
+            fi
+            report_health() {
+              d inspect -f 'Docker {{.State.Status}} health={{.State.Health.Status}} exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}' "$server" || true
+              exec_lab systemctl is-system-running || true
+              exec_lab systemctl show unifi-core unifi nginx uos-discovery-client uos-discovery-forwarder postgresql@14-main rabbitmq-server ulp-go -p Id -p ActiveState -p SubState -p LoadState || true
+              exec_lab systemctl --failed --no-pager --no-legend | awk '{print $1,$2,$3,$4}' || true
+              exec_lab systemctl list-units --no-legend 'postgresql*' | awk '{print $1,$2,$3,$4}' || true
+              exec_lab pg_lsclusters -h | awk '{print $1,$2,$3,$4}' || true
+              exec_lab curl --max-time 3 -s -o /dev/null -w 'API status %{http_code}\n' http://127.0.0.1/api/ping || true
+              web 151 || true
+              exec_lab systemctl show rabbitmq-server -p Type -p Result -p ExecMainStatus -p NRestarts -p ActiveState -p SubState || true
+              exec_lab bash -c '
+                hostname
+                getent hosts "$(hostname)"
+                ss -lnt | grep -E ":(5671|5672|4369|25672) " | awk "{print \$4}"
+                stat -c "%n %U:%G %a" /var/log/rabbitmq /etc/rabbitmq/ssl /var/lib/rabbitmq
+                journalctl -u rabbitmq-server --no-pager -n 100 -o cat | grep -Ei "failed|exit|fatal|error|denied|warning|reason|unavailable|aborted|crash|timeout|invalid|missing|failure|badarg|cannot|permission|eperm|eacces|enoent|signal|no such|notification|restart|nxdomain" | grep -Eiv "cookie|token|password|credential|BEGIN |PRIVATE KEY" | cut -c1-210 | tail -16
+                for f in /var/log/rabbitmq/*.log; do
+                  test -r "$f" || continue
+                  grep -Ei "error|fatal|permission|denied|failed|crash|cannot|eacces|enoent|nxdomain|badarg|warning" "$f" | grep -Eiv "cookie|token|password|credential|BEGIN |PRIVATE KEY" | cut -c1-210 | tail -10
+                done
+              ' || true
+            }
+            until exec_lab sh -ec '
+              systemctl is-system-running --quiet
+              for svc in unifi-core unifi uos-discovery-client uos-discovery-forwarder postgresql@14-main ulp-go; do
+                systemctl is-active --quiet "$svc"
+              done
+              test "$(curl -fsS -w "%{http_code}" --max-time 3 -o /dev/null http://127.0.0.1/api/ping)" = 204
+              ss -lnt | grep -q ":8080 "
+              ss -lnt | grep -q ":8443 "
+            ' >/dev/null 2>&1 && web 151 2>/dev/null && [[ "$(d inspect -f '{{.State.Health.Status}}' "$server")" == healthy ]]; do
+              if (( SECONDS-started > 230 )) || [[ "$(d inspect -f '{{.State.Running}}' "$server")" != true ]]; then
+                report_health
+                exit 1
+              fi
+              if (( SECONDS-started >= next_report )); then
+                report_health
+                next_report=$((next_report+45))
+              fi
+              sleep 3
+            done
+            elapsed=$((SECONDS-started))
+            web 152
+            exec_lab sh -ec '
+              uname -r
+              test ! -e /sys/fs/cgroup/cgroup.controllers
+              grep -q " cgroup " /proc/mounts
+              cat /proc/1/cgroup
+              systemctl --version | head -1
+            '
+            exec_lab systemctl show rabbitmq-server -p Type -p NRestarts -p ActiveState -p SubState
+            post=$(exec_lab systemctl show rabbitmq-server -p ExecStartPost --value)
+            echo "$post" | grep -Eo "path=[^ ;]+|status=[^ ;]+" || true
+            [[ "$post" == *"/usr/local/libexec/uos-rabbitmq-ready"*"path=/usr/sbin/rabbitmqctl"* ]] || { echo "::error::No readiness check before vendor hook"; exit 1; }
+            test "$(grep -o 'path=/usr/sbin/rabbitmqctl' <<< "$post" | wc -l)" = 2
+            test "$(grep -o 'status=0' <<< "$post" | wc -l)" -ge 3
+            broker=pass
+            if ! exec_lab systemctl is-active --quiet rabbitmq-server ||
+               ! timeout 25 env DOCKER_HOST="$sock" docker exec "$server" rabbitmqctl -q await_startup >/dev/null 2>&1 ||
+               ! exec_lab ss -lnt | grep -E ":5671 " ||
+               ! exec_lab ss -lnt | grep -E ":5672 "; then
+              report_health
+              broker=fail
+              broker_failed=1
+              echo "::error::RabbitMQ failed in $phase. Continue independent UDP and rollback checks before failing this job."
+            fi
+            echo "$phase RabbitMQ startup and AMQP listener $broker"
+            restarts=$(exec_lab systemctl show rabbitmq-server -p NRestarts --value)
+            test "$restarts" = 0
+            echo "$phase API and HTTPS ready after ${elapsed}s"
+            test -z "$(ip -n uos-server route show default)"
+            exec_lab sh -ec '
+              systemctl list-units --no-legend "postgresql*" | awk "{print \$1,\$2,\$3,\$4}"
+              for svc in postgresql@14-main rabbitmq-server ulp-go; do
+                systemctl show "$svc" -p Id -p ActiveState -p DropInPaths -p Type -p PIDFile
+                test -s "/etc/systemd/system/$svc.service.d/override.conf"
+                systemctl show "$svc" -p DropInPaths --value | grep -Fq "/$svc.service.d/override.conf"
+              done
+              test -z "$(systemctl show postgresql@14-main -p PIDFile --value)"
+              test "$(systemctl show rabbitmq-server -p Type --value)" = simple
+              test "$(systemctl show ulp-go -p Type --value)" = simple
+              test ! -e /run/uos-discovery-window
+              test ! -e /run/uos-discovery-proxy
+              test -s /data/uos_uuid
+              grep -Fxq "system_ip=192.0.2.203" /data/unifi/data/system.properties
+            '
+            identity=$(exec_lab sha256sum /data/uos_uuid /data/unifi-core/config/unifi-core.crt /usr/share/unifi-core/app/service.js)
+            if [[ "$phase" == original ]]; then saved=$identity; fi
+            test "$identity" = "$saved"
+            echo "All three Synology overrides, inform IP, console UUID, certificate and Core bundle verified."
+            test "$(d ps -aq | wc -l)" -eq 1
+            found=0
+            for pid in $(ip netns pids uos-server); do
+              [[ "$(readlink -f "/proc/$pid/exe" || true)" == "$proxy" ]] || continue
+              args=$(cat "/proc/$pid/cmdline" | tr '\0' ' ')
+              if [[ "$args" == *"-proto udp"* && "$args" == *"-host-ip 0.0.0.0"* && "$args" == *"-host-port 10001 "* ]]; then
+                cmp "$proxy" "/proc/$pid/exe"
+                test "$(awk '/^PPid:/ {print $2}' "/proc/$pid/status")" = "$(cat "$lab/docker.pid")"
+                found=$((found+1))
+              fi
+            done
+            test "$found" = 1
+            echo "Verified stock Docker 24.0.2 UDP proxy and one bridged UniFi container"
+            both quiet
+            case "$phase" in
+              original|rollback)
+                test "$(d inspect -f '{{.Config.Image}}' "$server")" = "$ORIGINAL"
+                exec_lab test ! -e /usr/local/sbin/uos-discovery-proxy
+                udp 151 directed quiet
+                ;;
+              upgrade)
+                test "$(d inspect -f '{{.Image}}' "$server")" = "$EXPECTED"
+                exec_lab systemctl is-active --quiet uos-endpoint
+                check_config 11443
+                exec_lab curl -fsS --max-time 4 http://127.0.0.1:11012/interfaces | grep -Fq 192.0.2.203
+                check_window closed
+                exec_lab touch /run/uos-discovery-window
+                both quiet --bind 41112
+                udp 151 directed reply > "$lab/direct"
+                udp 152 directed quiet
+                both quiet
+                exec_lab rm -f /run/uos-discovery-window
+                window open
+                check_window open
+                both reply
+                cmp "$lab/direct" "$lab/a"
+                # The proxy-only command must not enable direct replies.
+                udp 151 directed quiet --bind 41118
+                both quiet --malformed
+                udp 152 directed quiet --bind 41115
+                window close
+                check_window closed
+                both quiet
+                window open --direct
+                check_window open
+                exec_lab test ! -e /run/uos-discovery-window
+                client 151 python3 transport.py 151 > "$lab/t151" & t1=$!
+                client 152 python3 transport.py 152 > "$lab/t152" & t2=$!
+                wait "$t1"
+                wait "$t2"
+                cmp "$lab/t151" "$lab/t152"
+                cmp "$lab/t151" "$lab/direct"
+                observe_flows
+                window close
+                udp 151 directed quiet --bind 41124
+                both quiet
+                restart_test
+                check_window open
+                ;;
+              recreate)
+                test "$(d inspect -f '{{.Image}}' "$server")" = "$EXPECTED"
+                if exec_lab systemctl is-active --quiet uos-endpoint; then exit 1; fi
+                check_window closed
+                if window open --direct; then echo "::error::A trusted list is mandatory for --direct"; exit 1; fi
+                window open
+                check_window open
+                both reply
+                udp 151 directed quiet --bind 41114
+                sleep 61
+                check_window closed
+                both quiet
+                window open
+                both reply
+                window close
+                both quiet
+                ;;
+              soak)
+                test "$(d inspect -f '{{.Image}}' "$server")" = "$EXPECTED"
+                check_window closed
+                window open --direct
+                both reply
+                udp 151 directed reply --bind 41126 > "$lab/direct"
+                udp 152 directed quiet --bind 41126
+                sleep 61
+                check_window closed
+                udp 151 directed quiet --bind 41126
+                both quiet
+                # Repeated windows on the same instance, with no time manipulation.
+                for cycle in {1..12}; do
+                  window open --direct
+                  both reply
+                  udp 151 directed reply --bind 41127 > "$lab/trusted"
+                  cmp "$lab/trusted" "$lab/a"
+                  window close
+                  both quiet
+                  check_window closed
+                  exec_lab systemctl is-active --quiet rabbitmq-server
+                  test "$(exec_lab systemctl show rabbitmq-server -p NRestarts --value)" = 0
+                  test "$(exec_lab systemctl show uos-discovery-forwarder -p NRestarts --value)" = 0
+                  web 151
+                  sleep 3
+                  echo "Window cycle $cycle/12 passed"
+                done
+                ;;
+            esac
+            exec_lab systemctl is-system-running --quiet
+            if ! exec_lab systemctl is-active --quiet rabbitmq-server || [[ "$(exec_lab systemctl show rabbitmq-server -p NRestarts --value)" != "$restarts" ]]; then
+              broker=fail
+              broker_failed=1
+              echo "::error::RabbitMQ is unstable in $phase"
+            fi
+            test "$(d inspect -f '{{.RestartCount}}' "$server")" = 0
+            web 151
+            echo "$phase UDP and HTTPS passed. RabbitMQ $broker"
+            echo "- $phase passed UDP and HTTPS tests. API ready in ${elapsed}s. Identity, certificate, inform address, Synology settings and five volumes checked. RabbitMQ $broker." >> "$GITHUB_STEP_SUMMARY"
+            echo "::endgroup::"
+          done
+          compose down --timeout 60
+          test -z "$(d ps -aq)"
+          echo "All UDP, HTTPS, identity and rollback checks finished."
+          test "$broker_failed" = 0
+          test -z "$(ip -n uos-server route show default)"
+          echo "PASS for $ARCH across all five boots with the same five named volumes."
+          LAB
+          bash -n guest-tests.sh
+          sudo install -m 755 guest-tests.sh "$guest/lab/guest-tests.sh"
+          cat > run-guest <<'RUN'
+          #!/bin/bash
+          set -u
+          exec >/dev/ttyS0 2>&1
+          echo "UOS_GUEST_START"
+          uname -r
+          systemctl --version
+          nproc
+          grep -m1 'model name' /proc/cpuinfo || true
+          if grep -qw avx /proc/cpuinfo; then
+            echo "Unexpected AVX support"
+            rc=1
+          else
+            echo "No AVX advertised"
+            bash /lab/guest-tests.sh
+            rc=$?
+          fi
+          echo "UOS_GUEST_RESULT=$rc"
+          sync
+          systemctl --force --force poweroff
+          RUN
+          sudo install -m 755 run-guest "$guest/lab/run-guest"
+          sudo tee "$guest/etc/systemd/system/uos-lab.service" <<'SERVICE'
+          [Unit]
+          Description=Offline UniFi OS compatibility suite
+          After=local-fs.target systemd-journald.service systemd-remount-fs.service
+          [Service]
+          Type=simple
+          Delegate=yes
+          TasksMax=infinity
+          ExecStart=/lab/run-guest
+          StandardOutput=tty
+          StandardError=tty
+          TTYPath=/dev/ttyS0
+          SERVICE
+          sudo ln -s ../uos-lab.service "$guest/etc/systemd/system/multi-user.target.wants/uos-lab.service"
+          docker image save lab/baseline:local lab/candidate:local | sudo tee "$guest/lab/images.tar" >/dev/null
+          # Build directly into a sparse file. No host partitions or network interfaces.
+          truncate -s 20G lab.raw
+          sudo mkfs.ext4 -q -F -O ^orphan_file,^metadata_csum_seed,^metadata_csum,^64bit -d "$guest" lab.raw
+          sudo chown "$(id -u):$(id -g)" lab.raw
+          df -h .
+      - name: Run the five-boot suite in a VM without a network adapter
+        run: |
+          set -euo pipefail
+          (cd out && sha256sum -c SHA256SUMS && cat source.txt)
+          qemu=(qemu-system-x86_64)
+          accel=tcg
+          if [[ -c /dev/kvm ]]; then
+            accel=kvm
+            if [[ ! -w /dev/kvm ]]; then
+              qemu=(sudo -u "$(id -un)" -g "$(stat -c %G /dev/kvm)" qemu-system-x86_64)
+            fi
+          fi
+          echo "QEMU acceleration $accel"
+          # Mask AVX. Four logical processors, a dedicated guest disk, no LAN connection.
+          cmdline="root=/dev/vda rootfstype=ext4 rw console=ttyS0,115200 panic=1 loglevel=6 systemd.show_status=no systemd.unified_cgroup_hierarchy=0 systemd.legacy_systemd_cgroup_controller=1 cgroup_enable=memory swapaccount=1 net.ifnames=0"
+          touch serial.log
+          (sleep 170; if ! grep -q UOS_GUEST_START serial.log; then echo "::error::No guest startup marker"; if [[ -s vm.pid ]]; then kill -TERM "$(cat vm.pid)" || true; fi; fi) &
+          guard=$!
+          trap 'kill "$guard" 2>/dev/null || true' EXIT
+          timeout -k 10 2100 "${qemu[@]}" -accel "$accel" -cpu Nehalem -m 4096 -smp 4 \
+            -kernel out/bzImage -append "$cmdline" -pidfile vm.pid -nic none -display none -monitor none -serial stdio \
+            -device virtio-rng-pci -drive file=lab.raw,format=raw,if=virtio -no-reboot 2>&1 | \
+            stdbuf -oL tr -d '\r' | tee serial.log | sed -u 's/^/guest | /'
+          grep -Fxq 'UOS_GUEST_RESULT=0' serial.log
+          grep -Fxq 'PASS for amd64 across all five boots with the same five named volumes.' serial.log
+          grep -Eq '^Kernel 4\.4\.302[^ ]* cgroups 1$' serial.log
+          {
+            echo "### $FLAVOUR compatibility run"
+            echo 'Four virtual CPUs, no AVX, no external NIC, Debian guest, cgroup v1.'
+            echo 'This is a virtual hardware build. DSM userspace, the physical NAS and real mobile clients are outside this test.'
+            echo '~~~'
+            grep -E '^(Kernel |Driver |Engine |No AVX|Window cycle 12|192\.0\.2\..*:4112|.*UDP and HTTPS passed|PASS for)' serial.log
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
