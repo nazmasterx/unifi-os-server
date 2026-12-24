@@ -63,6 +63,7 @@ udp:
 | UOS_MANAGEMENT_IP | Host LAN IPv4 address for the optional bridge settings below |
 | UOS_MANAGEMENT_PORT | Published HTTPS port for those settings (default 11443) |
 | UOS_DISCOVERY_CIDRS | Trusted IPv4 sources for on-demand console replies (default empty) |
+| UOS_DISCOVERY_PROXY_WINDOW | Permit explicit 60-second discovery through the shared Docker gateway (default false) |
 | UOS_CLOUD_REPORT_OVERRIDE | Enable experimental Site Manager reporting (default false) |
 
 ### UOS_SYSTEM_IP
@@ -83,8 +84,8 @@ Overrides your detected hardware platform. Accepted values are: `synology`.
 ### Advertising a LAN endpoint in Docker bridge mode
 
 The container can see a different address and HTTPS port from those used
-by LAN clients. Two independent options let you advertise the published
-endpoint. Both are off by default. They leave device inform, port bindings
+by LAN clients. Separate options let you advertise the published
+endpoint. All are off by default. They leave device inform, port bindings
 and the HTTPS listener unchanged.
 
 For example, add these entries to the existing Compose service, substituting
@@ -118,7 +119,50 @@ one workaround is to replace the `host.docker.internal:host-gateway` entry
 under `extra_hosts` with `host.docker.internal:127.0.0.1`. This affects every
 process in the container. Check other uses of that name first.
 
-**Experimental Site Manager support.** Set `UOS_CLOUD_REPORT_OVERRIDE=true`
+#### Optional 60-second discovery through Docker's UDP proxy
+
+Some Docker versions deliver IPv4 broadcasts from the bridge gateway and
+replace the client's source port. **All clients behind that gateway can
+discover the console during this window.** Their addresses are unavailable
+to the CIDR filter. Use only on a trusted network. Leave the option off if
+you need per-client restrictions. Do not add the gateway to the allowlist.
+
+Add the following variables to the existing service, using your own LAN
+address and published HTTPS port. Keep `10001:10002/udp`. This image needs
+no new host routes, port mappings, sidecars or capabilities.
+
+```yaml
+environment:
+  UOS_MANAGEMENT_IP: "192.0.2.10"
+  UOS_MANAGEMENT_PORT: "11443"
+  UOS_DISCOVERY_PROXY_WINDOW: "true"
+```
+
+After recreating the container and waiting for it to become healthy, start
+discovery immediately before searching in the UniFi app. Check the remaining
+time or close the window early with the other two commands.
+
+```sh
+docker exec unifi-os-server uos-discovery-proxy open
+docker exec unifi-os-server uos-discovery-proxy status
+docker exec unifi-os-server uos-discovery-proxy close
+```
+
+Enabling the option alone sends no console replies. Opening again during an
+active window does not extend it. A forwarder restart closes it. The
+five-minute CIDR window remains separate. The proxy command requires a
+single private IPv4 default gateway on `eth0` outside any configured
+`UOS_DISCOVERY_CIDRS`. It admits at most eight recognised probes per second
+and 32 per window across all proxy clients. Announcements remain one-way.
+
+This can only work if the host proxy can already send replies to the LAN.
+It cannot repair a failed host send or recover a hidden client IP. Remove
+the option and recreate the container to disable the feature. The Site
+Manager override below is independent.
+
+#### Experimental Site Manager support
+
+Set `UOS_CLOUD_REPORT_OVERRIDE=true`
 on a single-IPv4 Docker bridge with `eth0`. A runtime systemd drop-in merges
 two settings into Core's existing `NODE_CONFIG`. It sets `ports.https` to
 the published port and points `discovery.discoveryClientUrl` to a loopback
@@ -136,7 +180,7 @@ boot. Check `journalctl -u unifi-core -u uos-endpoint` and verify
 `reportedState.ip` and `reportedState.mgmt_port` via `GET /v1/hosts` after
 upgrades. Omit the flag and recreate to disable it.
 
-Neither option guarantees that a client chooses a particular connection.
+No option guarantees that a client chooses a particular connection.
 Run `python3 test-management.py` and `node --test test-endpoint.cjs` on Linux
 with Perl and Node.js 24. Tests use fixtures and loopback sockets.
 
