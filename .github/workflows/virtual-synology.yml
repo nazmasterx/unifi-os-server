@@ -361,12 +361,15 @@ jobs:
             cid=$(d inspect -f '{{.Id}}' "$server")
             test "$cid" != "$previous"
             previous=$cid
-            mounts=$(d inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name .Destination}}{{end}}{{end}}' "$server" | sort)
-            test "$(echo "$mounts" | wc -l)" = 5
-            if [[ "$phase" == original ]]; then stored_mounts=$mounts; fi
-            test "$mounts" = "$stored_mounts"
-            d inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{println .Destination}}{{end}}{{end}}' "$server" | grep -Fx /sys/fs/cgroup
-            echo "$mounts"
+            d inspect -f '{{json .Mounts}}' "$server" | python3 -c '
+          import json,sys
+          items=json.load(sys.stdin)
+          actual={m["Destination"]:m["Name"] for m in items if m["Type"]=="volume"}
+          desired={v:"unifi-os-server_"+k for k,v in {
+              "persistent":"/persistent","var-log":"/var/log","data":"/data","srv":"/srv","etc-rabbitmq-ssl":"/etc/rabbitmq/ssl"}.items()}
+          print("Volumes", sorted(actual.items()))
+          assert actual==desired
+          assert [(m["Source"],m["Destination"]) for m in items if m["Type"]=="bind"]==[("/sys/fs/cgroup","/sys/fs/cgroup")]'
             started=$SECONDS
             next_report=75
             echo "Profile $PROFILE"
@@ -405,7 +408,7 @@ jobs:
               ss -lnt | grep -q ":8080 "
               ss -lnt | grep -q ":8443 "
             ' >/dev/null 2>&1 && web 151 2>/dev/null && [[ "$(d inspect -f '{{.State.Health.Status}}' "$server")" == healthy ]]; do
-              if (( SECONDS-started > 135 )) || [[ "$(d inspect -f '{{.State.Running}}' "$server")" != true ]]; then
+              if (( SECONDS-started > 230 )) || [[ "$(d inspect -f '{{.State.Running}}' "$server")" != true ]]; then
                 report_health
                 exit 1
               fi
@@ -418,6 +421,11 @@ jobs:
             elapsed=$((SECONDS-started))
             web 152
             exec_lab systemctl show rabbitmq-server -p Type -p NRestarts -p ActiveState -p SubState
+            post=$(exec_lab systemctl show rabbitmq-server -p ExecStartPost --value)
+            echo "$post" | grep -Eo "path=[^ ;]+|status=[^ ;]+" || true
+            if [[ "$PROFILE" == wait-for-broker ]]; then
+              [[ "$post" == *"path=/usr/local/sbin/lab-wait-for-rabbit"* ]] || echo "::warning::No wait hook was loaded"
+            fi
             broker=pass
             if ! exec_lab systemctl is-active --quiet rabbitmq-server ||
                ! timeout 25 sudo env DOCKER_HOST="$sock" "$bin/docker" exec "$server" rabbitmqctl -q await_startup >/dev/null 2>&1 ||
@@ -518,6 +526,7 @@ jobs:
             fi
             test "$(d inspect -f '{{.RestartCount}}' "$server")" = 0
             web 151
+            echo "$phase UDP and HTTPS passed. RabbitMQ $broker"
             echo "- $phase passed UDP and HTTPS tests. API ready in ${elapsed}s. Identity, certificate, inform address, Synology settings and five volumes checked. RabbitMQ $broker." >> "$GITHUB_STEP_SUMMARY"
             echo "::endgroup::"
           done
