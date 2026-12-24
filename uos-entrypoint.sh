@@ -326,6 +326,52 @@ if [ -n "${UOS_SYSTEM_IP+1}" ]; then
     chown unifi:unifi "$UNIFI_SYSTEM_PROPERTIES"
 fi
 
+# Optional shared discovery on a Docker bridge. Use the loader for this
+# service only. Leave custom launches and unsupported packages untouched.
+configure_discovery_loop() {
+    local loader vendor config override path
+    local unit=uos-discovery-client.service
+    local lib=/usr/local/lib/uos-discovery-loop.so
+    local client=/usr/bin/uos-discovery-client
+    case "$ARCH" in
+        amd64) loader=/lib64/ld-linux-x86-64.so.2 ;;
+        arm64) loader=/lib/ld-linux-aarch64.so.1 ;;
+        *) return 1 ;;
+    esac
+    [ -x "$loader" ] && [ -r "$lib" ] && [ -x "$client" ] || return 1
+    [ "$(dpkg-query -W -f='${Version}' uos-discovery-client)" = 6.0.9 ] || return 1
+    /usr/local/sbin/uos-discovery-proxy status >/dev/null 2>&1 || return 1
+    vendor=/usr/lib/systemd/system/$unit
+    [ -f "$vendor" ] || return 1
+    [ "$(grep -E '^[[:space:]]*ExecStart[[:space:]]*=' "$vendor")" = "ExecStart=$client" ] || return 1
+    grep -qx 'Type=simple' "$vendor" && grep -qx 'User=root' "$vendor" || return 1
+    for path in /etc/systemd/system /run/systemd/system /usr/lib/systemd/system; do
+        config=$path/$unit
+        if [ -e "$config" ] || [ -L "$config" ]; then
+            [ "$vendor" -ef "$config" ] || cmp -s "$vendor" "$config" || return 1
+        fi
+        for override in "$config.d/"*.conf; do
+            if [ -e "$override" ] || [ -L "$override" ]; then return 1; fi
+        done
+    done
+    "$loader" --verify "$client" || return 1
+    "$loader" --preload "$lib" --list "$client" 2>/dev/null | grep -Fq "$lib" || return 1
+    local folder=/run/systemd/system/$unit.d
+    mkdir -p "$folder" || return 1
+    cat > "$folder/.uos-loop-new" <<UNIT || return 1
+[Service]
+PassEnvironment=UOS_DISCOVERY_PROXY_WINDOW
+ExecStart=
+ExecStart=$loader --preload $lib $client
+UNIT
+    mv "$folder/.uos-loop-new" "$folder/90-uos-discovery-loop.conf" || return 1
+    echo "Local handling enabled for the discovery client's shared-window broadcasts"
+}
+if [[ "$APP_MODEL" == UOSSERVER && "$APP_VERSION" == 6.0.24 &&
+      "${UOS_DISCOVERY_LOOPBACK:-}" == true && "${UOS_DISCOVERY_PROXY_WINDOW:-}" == true ]]; then
+    configure_discovery_loop || echo "Keeping the original UniFi discovery launch" >&2
+fi
+
 # Keep the experimental Site Manager override independent of UDP discovery.
 if [[ "$APP_MODEL" == "UOSSERVER" && "${UOS_CLOUD_REPORT_OVERRIDE:-}" == "true" ]]; then
     /bin/sh /usr/local/sbin/uos-lan-report --configure || echo "Skipping LAN report override" >&2

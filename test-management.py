@@ -1,6 +1,7 @@
 """Run with python3 test-management.py on Linux with Perl and Node 24."""
 import json
 import os
+import resource
 import shutil
 import socket
 import struct
@@ -43,6 +44,7 @@ class Discovery(unittest.TestCase):
         base = Path(temp.name)
         self.window = base / "window"
         self.proxy_window = base / "proxy-window"
+        self.usage = base / "proxy-window-usage"
         self.proxy_cli = base / "uos-discovery-proxy"
         self.routes = base / "route"
         # The usual client is the gateway only for proxy tests.
@@ -78,17 +80,18 @@ class Discovery(unittest.TestCase):
             self.proxy_window.touch(mode=0o600)
             self.proxy_window.write_text(f"{time.clock_gettime(time.CLOCK_BOOTTIME)}\n")
         proc = subprocess.Popen(cmd, env=self.env, stdout=subprocess.PIPE)
+        self.forwarder = proc
         self.addCleanup(proc.stdout.close)
         self.addCleanup(proc.wait, timeout=3)
         self.addCleanup(proc.terminate)
         self.assertIn(b"Forwarding discovery", proc.stdout.readline())
         self.assertFalse(self.proxy_window.exists())
 
-    def proxy(self, action, *flags, fails=False):
+    def proxy(self, action, *flags, fails=False, full=False):
         result = subprocess.run(["perl", self.proxy_cli, action, *flags], env=self.env,
                                 capture_output=True, text=True, timeout=3)
         self.assertEqual(result.returncode != 0, fails, result.stdout + result.stderr)
-        return result.stdout.strip().split(" ", 1)[0]
+        return result.stdout.strip() if full else result.stdout.strip().split(" ", 1)[0]
 
     def forward(self, query, client=None):
         (client or self.client).sendto(query, self.dest)
@@ -232,6 +235,72 @@ class Discovery(unittest.TestCase):
             client.sendto(b"\x01\0\0\0", self.dest)
             with self.assertRaises(socket.timeout):
                 self.core.recv(4096)
+        self.assertIn("8/32 probes used", self.proxy("status", full=True))
+
+    def test_proxy_budget_status_is_per_window(self):
+        self.start(cidrs="127.0.0.2/32", UOS_DISCOVERY_PROXY_WINDOW="true")
+        direct = self.udp("127.0.0.2")
+        self.proxy("open", "--direct")
+        marker = self.proxy_window.read_text()
+        self.assertNotIn("/32", self.proxy("status", full=True))
+        self.window.touch()
+        self.exchange(client=direct)  # The five-minute window is independent.
+        self.assertNotIn("/32", self.proxy("status", full=True))
+        self.window.unlink()
+        self.exchange()
+        self.forward(b"\x01\0\0\0", direct)  # Count admission even without a reply.
+        for _ in range(2):
+            status = self.proxy("status", full=True)
+            self.assertTrue(status.startswith("open via "))
+            self.assertIn("with trusted direct replies (2/32 probes used)", status)
+        self.assertEqual(self.proxy_window.read_text(), marker)
+        self.assertEqual(self.usage.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.usage.read_text(), marker.split()[0] + " 2\n")
+        self.proxy("close")
+        self.assertEqual(self.proxy("status", full=True), "closed")
+        self.proxy("open")
+        self.assertNotIn("/32", self.proxy("status", full=True))
+        self.exchange()
+        self.assertIn("(1/32 probes used)", self.proxy("status", full=True))
+        self.forwarder.terminate()
+        self.forwarder.wait(timeout=3)
+        self.assertNotIn("/32", self.proxy("status", full=True))
+
+    def test_proxy_counter_failure_does_not_affect_admission(self):
+        self.start(cidrs="", UOS_DISCOVERY_PROXY_WINDOW="true")
+        self.proxy("open")
+        marker = self.proxy_window.read_text()
+        self.exchange()
+        self.assertIn("(1/32 probes used)", self.proxy("status", full=True))
+        # Restrict only the disposable forwarder. The next write will be short.
+        resource.prlimit(self.forwarder.pid, resource.RLIMIT_FSIZE, (1, 1))
+        for _ in range(7):
+            self.exchange()
+        self.core.settimeout(0.2)
+        self.client.sendto(b"\x01\0\0\0", self.dest)
+        with self.assertRaises(socket.timeout):
+            self.core.recv(4096)
+        self.assertNotIn("/32", self.proxy("status", full=True))
+        self.assertEqual(self.proxy_window.read_text(), marker)
+        self.proxy("close")
+        self.quiet()
+
+    def test_proxy_counter_rejects_invalid_files(self):
+        self.start(cidrs="", UOS_DISCOVERY_PROXY_WINDOW="true")
+        self.proxy("open")
+        self.exchange()
+        stamp = self.proxy_window.read_text().strip()
+        for record in ("", f"{stamp} 33\n", f"{stamp} 1\nextra\n"):
+            self.usage.write_text(record)
+            self.assertNotIn("/32", self.proxy("status", full=True))
+        self.usage.unlink()
+        self.usage.symlink_to(self.proxy_window)
+        self.exchange()
+        self.assertEqual(self.proxy_window.read_text(), stamp + "\n")
+        self.assertNotIn("/32", self.proxy("status", full=True))
+        self.usage.unlink()
+        os.mkfifo(self.usage)
+        self.assertNotIn("/32", self.proxy("status", full=True))
 
     def test_proxy_expiry_and_invalid_markers(self):
         self.start(cidrs="", UOS_DISCOVERY_PROXY_WINDOW="true")
@@ -295,6 +364,7 @@ class Discovery(unittest.TestCase):
                     self.core.recv(4096)
             time.sleep(1.05)  # Age out the rolling second, including after probe 32.
         self.proxy("open")  # No renewal or reset of the total budget.
+        self.assertIn("(32/32 probes used)", self.proxy("status", full=True))
         other.sendto(b"\x01\0\0\0", self.dest)
         with self.assertRaises(socket.timeout):
             self.core.recv(4096)

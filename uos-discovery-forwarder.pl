@@ -9,7 +9,7 @@ use warnings;
 use IO::Select;
 use Socket qw(AF_INET inet_pton);
 use Time::HiRes qw(time clock_gettime CLOCK_BOOTTIME);
-use Fcntl qw(O_WRONLY O_CREAT O_EXCL O_RDONLY O_NOFOLLOW O_NONBLOCK);
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL O_RDONLY O_NOFOLLOW O_NONBLOCK :flock);
 use IO::Socket::INET;
 
 $| = 1;
@@ -84,6 +84,8 @@ if ($local && length($cidrs)) {
 }
 
 my $marker = '/run/uos-discovery-proxy';
+my $usage = "$marker-usage";
+my $proxy_limit = 32;
 my $opt_in = $local && ($ENV{UOS_DISCOVERY_PROXY_WINDOW} // '') eq 'true';
 # Even with proxy replies off, a shared gateway is never a direct client.
 my $gateway = ($opt_in || @networks) ? bridge_gateway() : undef;
@@ -112,6 +114,20 @@ sub close_proxy {
     unlink($marker) || $!{ENOENT} or die "Cannot close discovery window: $!\n";
 }
 
+# The counter is advisory. Only report a complete record for this window
+# while the forwarder holds the writer lock.
+sub budget_status {
+    my ($opened) = @_;
+    sysopen my $fh, $usage, O_RDONLY | O_NOFOLLOW | O_NONBLOCK or return '';
+    my @st = stat($fh);
+    return '' unless @st && -f _ && $st[3] == 1 && $st[4] == $> && !($st[2] & 0077);
+    sysread($fh, my $record, 64) or return '';
+    return '' unless $record =~ /\A\Q$opened\E ([1-9][0-9]?)\n\z/ && $1 <= $proxy_limit;
+    my $used = $1;
+    return '' if flock($fh, LOCK_SH | LOCK_NB) || !$!{EWOULDBLOCK};
+    return " ($used/$proxy_limit probes used)";
+}
+
 if ($control) {
     my $direct = @ARGV == 2 && $ARGV[0] eq 'open' && $ARGV[1] eq '--direct';
     die "Usage: uos-discovery-proxy open [--direct] | status | close\n"
@@ -137,9 +153,10 @@ if ($control) {
         warn "Any client forwarded by the shared gateway may discover this console for 60 seconds.\n";
     }
     if (defined $opened) {
-        printf "open via %s (%.1f seconds left)%s\n", inet_ntoa($gateway),
+        printf "open via %s (%.1f seconds left)%s%s\n", inet_ntoa($gateway),
             $opened + 60 - clock_gettime(CLOCK_BOOTTIME),
-            defined(proxy_window(1)) ? ' with trusted direct replies' : '';
+            defined(proxy_window(1)) ? ' with trusted direct replies' : '',
+            $ARGV[0] eq 'status' ? budget_status($opened) : '';
     } else {
         print "closed\n";
     }
@@ -159,6 +176,13 @@ my $out = IO::Socket::INET->new(Proto => 'udp', Broadcast => 1)
 
 # The forwarder never inherits a proxy window after a restart.
 close_proxy() if $opt_in;
+sub open_counter {
+    unlink($usage) || $!{ENOENT} or return;
+    sysopen my $fh, $usage, O_WRONLY | O_CREAT | O_EXCL, 0600 or return;
+    flock($fh, LOCK_EX | LOCK_NB) or return;
+    return $fh;
+}
+my $counter = $enabled ? open_counter() : undef;
 warn "Proxy discovery unavailable, check bridge and management settings\n" if $opt_in && !$enabled;
 print "Forwarding discovery from udp $listen_port to $target_host:$target_port\n";
 
@@ -221,9 +245,17 @@ sub proxy_budget {
         ($generation, $used) = ($opened, 0);
     }
     shift @recent while @recent && $recent[0] <= $now - 1;
-    return if $used >= 32 || @recent >= 8;
+    return if $used >= $proxy_limit || @recent >= 8;
     push @recent, $now;
     ++$used;
+    # One short write per admission. Release the lock on any failure so
+    # status cannot report a stale count. Never read this file for admission.
+    if ($counter) {
+        my $record = "$opened $used\n";
+        local $SIG{XFSZ} = 'IGNORE';
+        undef $counter unless truncate($counter, 0) && sysseek($counter, 0, 0)
+            && (syswrite($counter, $record) // 0) == length($record);
+    }
     return 1;
 }
 
