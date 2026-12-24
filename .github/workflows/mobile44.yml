@@ -101,7 +101,7 @@ jobs:
           # Use userspace that still supports the legacy cgroup hierarchy.
           sudo apt-get install -y -qq --no-install-recommends debootstrap debian-archive-keyring
           sudo debootstrap --arch=amd64 --variant=minbase --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
-            --include=perl,systemd-sysv,dbus,iproute2,iptables,kmod,python3,curl,procps,util-linux,conntrack,e2fsprogs,ca-certificates,diffutils,iputils-ping \
+            --include=perl,systemd-sysv,dbus,iproute2,iptables,kmod,python3,curl,procps,util-linux,conntrack,tcpdump,e2fsprogs,ca-certificates,diffutils,iputils-ping \
             bullseye "$guest" https://deb.debian.org/debian >bootstrap.log 2>&1 || { tail -35 bootstrap.log; sudo tail -20 "$guest/debootstrap/debootstrap.log" || true; exit 1; }
           tail -n 3 bootstrap.log
           sudo chroot "$guest" update-alternatives --set iptables /usr/sbin/iptables-legacy
@@ -251,7 +251,7 @@ jobs:
                           data, peer = sock.recvfrom(65535)
                       except socket.timeout:
                           if expectation != "quiet":
-                              raise AssertionError((name,leg,q,"no reply"))
+                              print("MISSING",name,leg,q,flush=True)
                           ports.append(0)
                           print("MOBILE_DATA",name+"-p"+str(port),q,0,"-")
                           continue
@@ -433,6 +433,11 @@ jobs:
               exec_lab rm -f /run/uos-discovery-window
               probe 151 strictClosed 42101 direct/quiet
             else
+              # Keep only UDP port and length diagnostics inside this sealed guest.
+              pid=$(d inspect -f '{{.State.Pid}}' "$server")
+              nsenter -t "$pid" -n tcpdump -i any -p -l -nn -q -tt -s 48 'udp and (port 10001 or port 10002)' >udp.log 2>summary.log &
+              monitor=$!
+              sleep 1
               window open
               probe 151 proxyDirectFirst 42300 direct/quiet broadcast/translated
               probe 151 proxyBroadcastFirst 42301 broadcast/published direct/published
@@ -454,6 +459,21 @@ jobs:
               window status | grep -F 'with trusted direct replies'
               window close
               probe 151 sharedClosed 42202 broadcast/quiet direct/quiet
+              # Retain the original sequence above. Retest both fixed-port orders
+              # in a separate fresh window without changing the container.
+              window open --direct
+              for round in 1 2 3; do
+                probe 151 "repeatDirect$round" 10001 direct/published broadcast/translated | grep -v '^MOBILE_DATA '
+                probe 152 "repeatBroadcast$round" 10001 broadcast/published direct/published | grep -v '^MOBILE_DATA '
+              done
+              window close
+              kill -INT "$monitor" || true
+              wait "$monitor" || true
+              tail -4 summary.log
+              if test -s udp.log; then
+                echo "VM switch diagnostics (addresses, ports and lengths only)"
+                tail -135 udp.log
+              fi
             fi
             test "$(d inspect -f '{{.RestartCount}}' "$server")" = 0
             for unit in uos-discovery-forwarder rabbitmq-server; do
@@ -547,6 +567,8 @@ jobs:
           grep -q '^PASS shared ' serial.log
           sed -n 's/^MOBILE_DATA //p' serial.log > sessions.txt
           echo "Trace contains $(wc -l < sessions.txt) individual VM probes"
+          grep '^MISSING ' serial.log >missing.log || true
+          echo "Unexpected timeouts $(wc -l < missing.log)"
           test "$(wc -l < sessions.txt)" = 68
           test "$(cut -d' ' -f1 sessions.txt | sort -u | wc -l)" = 20
           # Reclaim this job's disposable guest before loading the SDK.
@@ -903,7 +925,7 @@ jobs:
           sudo ip -n "$ns" link set lo up
           sudo ip netns exec "$ns" setpriv --reuid="$(id -u)" --regid="$(id -g)" --groups="$kvm" \
               --no-new-privs env -i HOME="$work" ANDROID_HOME="$sdk" ANDROID_AVD_HOME="$ANDROID_AVD_HOME" \
-              PATH="$sdk/platform-tools:/usr/bin:/bin" timeout -k 10 360 bash -seuo pipefail <<'ANDROID'
+              PATH="$sdk/platform-tools:/usr/sbin:/usr/bin:/bin" timeout -k 10 360 bash -seuo pipefail <<'ANDROID'
           [[ -r /dev/kvm && -w /dev/kvm && $(ip -o link | wc -l) -eq 1 ]]
           adb start-server </dev/null
           "$ANDROID_HOME/emulator/emulator" -avd lab -port 5554 -no-window -no-audio -no-boot-anim \
@@ -949,3 +971,9 @@ jobs:
             cat "$work/actual"
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Enforce zero missed responses across the original matrix and fixed-port repetitions
+        if: always()
+        run: |
+          test -e missing.log
+          if test -s missing.log; then cat missing.log; exit 1; fi
