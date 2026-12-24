@@ -1,8 +1,6 @@
 name: Check UniFi proxy window on stock Docker 24.0.2
 on:
-  push:
-    branches: [ci/verify-bridge-248]
-    paths: [.github/workflows/bridge-check.yml]
+  workflow_call:
 
 permissions: {}
 jobs:

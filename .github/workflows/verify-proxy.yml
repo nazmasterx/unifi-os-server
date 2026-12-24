@@ -2,7 +2,7 @@ name: Single-container UDP proxy comparison
 on:
   push:
     branches: [ci/verify-bridge-248]
-    paths: [.github/workflows/verify-proxy.yml]
+    paths: [.github/workflows/verify-proxy.yml, .github/workflows/bridge-check.yml]
 
 permissions: {}
 jobs:
@@ -17,7 +17,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 22
     env:
-      PR: f6e2bb1345c261ef7bf215921e621de86a884cb1
+      PR: c6524a938b6b51ba6b26ff00774965977917f849
       ARCH: ${{ matrix.arch }}
       CPU: ${{ matrix.cpu }}
     steps:
@@ -316,3 +316,6 @@ jobs:
           fi
           sudo ip netns del uos-client || true
           sudo ip netns del uos-server || true
+
+  engine24:
+    uses: ./.github/workflows/bridge-check.yml
