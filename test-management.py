@@ -30,39 +30,62 @@ def packet(header, ip="198.51.100.1", port=443, model=b"UOSSERVER", fields=True)
 
 
 class Discovery(unittest.TestCase):
-    def udp(self):
+    def udp(self, host="127.0.0.1"):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.addCleanup(sock.close)
-        sock.bind(("127.0.0.1", 0))
+        sock.bind((host, 0))
         sock.settimeout(1)
         return sock
 
     def start(self, cidrs="127.0.0.1/32", args=False, **settings):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.window = Path(temp.name) / "window"
+        base = Path(temp.name)
+        self.window = base / "window"
+        self.proxy_window = base / "proxy-window"
+        self.proxy_cli = base / "uos-discovery-proxy"
+        self.routes = base / "route"
+        self.routes.write_text(
+            "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n"
+            "eth0 00000000 0100007F 0003 0 0 0 00000000 0 0 0\n")
         self.client, self.core, listener = self.udp(), self.udp(), self.udp()
         self.client.settimeout(0.2)
         self.dest = listener.getsockname()
         listener.close()
-        # Isolate the marker, bind addresses and ports from real discovery.
+        # Isolate both markers, routing, addresses and ports from real discovery.
         target = "127.0.0.1:" + str(self.core.getsockname()[1])
         src = (ROOT / "uos-discovery-forwarder.pl").read_text()
         src = src.replace("/run/uos-discovery-window", str(self.window))
-        src = src.replace("0.0.0.0", "127.0.0.1")
-        cmd = ["perl", str(Path(temp.name) / "forwarder.pl")]
+        src = src.replace("/run/uos-discovery-proxy", str(self.proxy_window))
+        src = src.replace("/proc/net/route", str(self.routes))
+        # Our synthetic gateway is a loopback address rather than RFC 1918.
+        src = src.replace("sub private_gateway {", "sub private_gateway { return 1;")
+        src = src.replace("LocalAddr => '0.0.0.0'", "LocalAddr => '127.0.0.1'")
+        cmd = ["perl", str(base / "forwarder.pl")]
         if args:
             cmd += [str(self.dest[1]), target]
         else:
             src = src.replace("// 10002", "// " + str(self.dest[1]))
             src = src.replace("127.255.255.255:10001", target)
         Path(cmd[1]).write_text(src)
-        env = dict(ENV, **ENDPOINT, UOS_DISCOVERY_CIDRS=cidrs)
-        proc = subprocess.Popen(cmd, env={**env, **settings}, stdout=subprocess.PIPE)
+        self.proxy_cli.symlink_to(cmd[1])
+        self.env = {**ENV, **ENDPOINT, "UOS_DISCOVERY_CIDRS": cidrs, **settings}
+        if not args and settings.get("UOS_DISCOVERY_PROXY_WINDOW") == "true":
+            # Simulate a process restart during an open window.
+            self.proxy_window.touch(mode=0o600)
+            self.proxy_window.write_text(f"{time.clock_gettime(time.CLOCK_BOOTTIME)}\n")
+        proc = subprocess.Popen(cmd, env=self.env, stdout=subprocess.PIPE)
         self.addCleanup(proc.stdout.close)
         self.addCleanup(proc.wait, timeout=3)
         self.addCleanup(proc.terminate)
         self.assertIn(b"Forwarding discovery", proc.stdout.readline())
+        self.assertFalse(self.proxy_window.exists())
+
+    def proxy(self, action, fails=False):
+        result = subprocess.run(["perl", self.proxy_cli, action], env=self.env,
+                                capture_output=True, text=True, timeout=3)
+        self.assertEqual(result.returncode != 0, fails, result.stdout + result.stderr)
+        return result.stdout.strip().split(" ", 1)[0]
 
     def forward(self, query, client=None):
         (client or self.client).sendto(query, self.dest)
@@ -70,32 +93,130 @@ class Discovery(unittest.TestCase):
         self.assertEqual(data, query)
         return peer
 
-    def quiet(self, query=b"\x01\0\0\0"):
-        self.core.sendto(packet(b"\x01\0"), self.forward(query))
+    def quiet(self, query=b"\x01\0\0\0", client=None):
+        self.core.sendto(packet(b"\x01\0"), self.forward(query, client))
         with self.assertRaises(socket.timeout):
-            self.client.recv(4096)
+            (client or self.client).recv(4096)
+
+    def exchange(self, query=b"\x01\0\0\0", header=b"\x01\0", client=None):
+        self.core.sendto(packet(header), self.forward(query, client))
+        self.assertEqual((client or self.client).recvfrom(4096), (packet(header, IP, 10443), self.dest))
 
     def test_window(self):
         self.start()
         self.quiet()
         self.window.touch()
         for query, header in [(b"\x01\0\0\0", b"\x01\0"), (b"\x02\x08\0\0", b"\x02\x09")]:
-            peer = self.forward(query)
-            self.core.sendto(packet(header), peer)
-            self.assertEqual(self.client.recvfrom(4096), (packet(header, IP, 10443), self.dest))
+            self.exchange(query, header)
         os.utime(self.window, (time.time() - 301,) * 2)
         self.quiet()
 
+    def test_proxy_and_direct_windows_are_independent(self):
+        self.start(cidrs="127.0.0.2/32", UOS_DISCOVERY_PROXY_WINDOW="true")
+        direct = self.udp("127.0.0.2")
+        direct.settimeout(0.2)
+        self.assertEqual(self.proxy("status"), "closed")
+        self.window.touch()
+        self.quiet()
+        self.exchange(client=direct)
+        self.window.unlink()
+        self.assertEqual(self.proxy("open"), "open")
+        opened = self.proxy_window.read_text()
+        self.assertEqual(self.proxy("status"), "open")
+        self.assertEqual(self.proxy("open"), "open")
+        self.assertEqual(self.proxy_window.read_text(), opened)
+        self.quiet(client=direct)
+        self.exchange()
+        self.exchange(b"\x02\x08\0\0", b"\x02\x09")
+        self.assertEqual(self.proxy("close"), "closed")
+        self.assertEqual(self.proxy("status"), "closed")
+        self.quiet()
+
+    def test_proxy_expiry_and_invalid_markers(self):
+        self.start(cidrs="", UOS_DISCOVERY_PROXY_WINDOW="true")
+        self.proxy("open")
+        opened = float(self.proxy_window.read_text())
+        for stamp in [f"{opened - 61}\n", f"{opened + 61}\n", "", f"{opened}\nextra\n"]:
+            with self.subTest(stamp=stamp):
+                self.proxy_window.write_text(stamp)
+                self.proxy_window.touch()
+                self.assertEqual(self.proxy("status"), "closed")
+                self.quiet()
+        self.proxy("open")
+        self.exchange()
+        self.proxy_window.chmod(0o644)
+        self.quiet()
+
+    def test_proxy_refuses_invalid_settings(self):
+        enabled = dict(UOS_DISCOVERY_PROXY_WINDOW="true")
+        for cidrs, settings in [("", {}), ("", dict(enabled, UOS_MANAGEMENT_PORT="65536")),
+                                ("127.0.0.0/8", enabled), ("192.0.2.0/24,invalid", enabled)]:
+            with self.subTest(cidrs=cidrs, settings=settings):
+                self.start(cidrs=cidrs, **settings)
+                self.proxy("open", fails=True)
+                self.assertFalse(self.proxy_window.exists())
+                self.proxy_window.touch(mode=0o600)
+                self.proxy_window.write_text(f"{time.clock_gettime(time.CLOCK_BOOTTIME)}\n")
+                self.quiet()
+
+    def test_proxy_ambiguous_route(self):
+        self.start(cidrs="", UOS_DISCOVERY_PROXY_WINDOW="true")
+        self.proxy("open")
+        self.exchange()
+        with self.routes.open("a") as routes:
+            routes.write("eth0 00000000 0200007F 0003 0 0 0 00000000 0 0 0\n")
+        self.quiet()
+        self.proxy("open", fails=True)
+        self.proxy("close")
+
+    def test_proxy_reopen_discards_pending_reply(self):
+        self.start(cidrs="", UOS_DISCOVERY_PROXY_WINDOW="true")
+        self.proxy("open")
+        peer = self.forward(b"\x01\0\0\0")
+        self.proxy("close")
+        self.proxy("open")
+        self.core.sendto(packet(b"\x01\0"), peer)
+        with self.assertRaises(socket.timeout):
+            self.client.recv(4096)
+        self.exchange()
+
+    def test_proxy_limits_cover_all_source_ports(self):
+        self.start(cidrs="", UOS_DISCOVERY_PROXY_WINDOW="true")
+        self.proxy("open")
+        other = self.udp()
+        self.core.settimeout(0.2)
+        for batch in range(4):
+            for _ in range(8):
+                self.exchange()
+            if batch == 0:
+                other.sendto(b"\x01\0\0\0", self.dest)
+                with self.assertRaises(socket.timeout):
+                    self.core.recv(4096)
+            time.sleep(1.05)  # Age out the rolling second, including after probe 32.
+        self.proxy("open")  # No renewal or reset of the total budget.
+        other.sendto(b"\x01\0\0\0", self.dest)
+        with self.assertRaises(socket.timeout):
+            self.core.recv(4096)
+        self.proxy("close")
+        self.proxy("open")
+        self.exchange(client=other)
+
     def test_device_announcements_stay_one_way(self):
-        self.start()
+        self.start(cidrs="127.0.0.2/32", UOS_DISCOVERY_PROXY_WINDOW="true")
+        direct = self.udp("127.0.0.2")
+        direct.settimeout(0.2)
         fields = tlv(1, b"\x02\0\0\0\0\x01") + tlv(11, b"lab") + tlv(20, b"test-switch")
         announcement = b"\x01\0" + struct.pack("!H", len(fields)) + fields
         # quiet() checks byte-for-byte delivery and absence of a return packet.
         self.quiet(announcement)
         self.window.touch()
-        self.quiet(announcement)
+        self.quiet(announcement, direct)
         self.window.unlink()
+        self.proxy("open")
         self.quiet(announcement)
+        self.quiet(b"\x01\0\0\0extra")
+        self.quiet(b"\x01\0\0")
+        self.exchange()
 
     def test_overlapping_queries_keep_their_own_replies(self):
         self.start()
