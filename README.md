@@ -81,6 +81,11 @@ Set UniFi OS Server hostname (recommended) or IP address for inform. To adopt de
 
 Overrides your detected hardware platform. Accepted values are: `synology`.
 
+On Synology, the UOS Server image waits for RabbitMQ before UniFi's
+post-start commands run. A failed readiness check fails the service start
+so systemd can retry. The console HTTP health check alone cannot confirm
+broker readiness.
+
 ### Advertising a LAN endpoint in Docker bridge mode
 
 The container can see a different address and HTTPS port from those used
@@ -159,6 +164,28 @@ This can only work if the host proxy can already send replies to the LAN.
 It cannot repair a failed host send or recover a hidden client IP. Remove
 the option and recreate the container to disable the feature. The Site
 Manager override below is independent.
+
+#### Clients that use both directed probes and broadcasts
+
+On Docker 24.0.2 a client can get a broadcast reply from a different UDP
+source port after querying the published IP from the same client port.
+The source port on the LAN is controlled outside the container. A client
+that accepts replies only from UDP 10001 may discard that broadcast.
+
+If both paths are needed on a trusted LAN, configure
+`UOS_DISCOVERY_CIDRS` with the client addresses, for example
+`192.0.2.151/32`, and use the following command in place of `open`.
+
+```sh
+docker exec unifi-os-server uos-discovery-proxy open --direct
+```
+
+This lets an allowed client receive a direct reply before a subsequent
+broadcast. It cannot force the source port of the broadcast reply.
+**All clients behind the Docker proxy still share broadcast access.**
+The CIDRs apply only when the original source is visible. Both paths share
+the 60-second deadline and probe budget. Close before changing modes.
+This command leaves any separate five-minute window untouched.
 
 #### Experimental Site Manager support
 

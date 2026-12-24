@@ -271,6 +271,27 @@ if { [ -f "$SYS_VENDOR" ] && grep -q "Synology" "$SYS_VENDOR"; } \
 
     # Set rabbitmq overrides
     mkdir -p /etc/systemd/system/rabbitmq-server.service.d
+    if [ "$APP_MODEL" = "UOSSERVER" ]; then
+        # Type=simple starts the vendor's rabbitmqctl hooks before the broker
+        # is ready. Order this check ahead of them without replacing any hook.
+        mkdir -p /usr/local/libexec || exit 1
+        cat > /usr/local/libexec/uos-rabbitmq-ready <<'EOF' || exit 1
+#!/bin/sh
+set -eu
+for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    if timeout -k 2 10 /usr/sbin/rabbitmqctl -q await_startup >/dev/null 2>&1; then
+        exit 0
+    fi
+    sleep 1
+done
+echo "RabbitMQ failed to start before UniFi post-start configuration" >&2
+exit 1
+EOF
+        cat > /etc/systemd/system/rabbitmq-server.service.d/00-uos-ready.conf <<'EOF' || exit 1
+[Service]
+ExecStartPost=/bin/sh /usr/local/libexec/uos-rabbitmq-ready
+EOF
+    fi
     {
         echo "[Service]"
         echo "Type=simple"

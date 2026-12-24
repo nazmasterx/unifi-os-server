@@ -81,8 +81,8 @@ class Discovery(unittest.TestCase):
         self.assertIn(b"Forwarding discovery", proc.stdout.readline())
         self.assertFalse(self.proxy_window.exists())
 
-    def proxy(self, action, fails=False):
-        result = subprocess.run(["perl", self.proxy_cli, action], env=self.env,
+    def proxy(self, action, *flags, fails=False):
+        result = subprocess.run(["perl", self.proxy_cli, action, *flags], env=self.env,
                                 capture_output=True, text=True, timeout=3)
         self.assertEqual(result.returncode != 0, fails, result.stdout + result.stderr)
         return result.stdout.strip().split(" ", 1)[0]
@@ -131,6 +131,56 @@ class Discovery(unittest.TestCase):
         self.assertEqual(self.proxy("close"), "closed")
         self.assertEqual(self.proxy("status"), "closed")
         self.quiet()
+
+    def test_temporary_direct_fallback_is_explicit_and_bounded(self):
+        self.start(cidrs="127.0.0.2/32", UOS_DISCOVERY_PROXY_WINDOW="true")
+        direct, other = self.udp("127.0.0.2"), self.udp("127.0.0.3")
+        for sock in direct, other:
+            sock.settimeout(0.2)
+        self.proxy("open")
+        self.proxy("open", "--direct", fails=True)
+        self.quiet(client=direct)
+        self.proxy("close")
+        self.assertEqual(self.proxy("open", "--direct"), "open")
+        stamp = self.proxy_window.read_text()
+        self.proxy("open", "--direct")
+        self.proxy("open", fails=True)
+        self.assertEqual(self.proxy_window.read_text(), stamp)
+        self.assertFalse(self.window.exists())
+        self.exchange(client=direct)
+        self.exchange()
+        self.quiet(client=other)
+        delayed = self.forward(b"\x01\0\0\0", direct)
+        self.proxy("close")
+        self.proxy("open")
+        self.core.sendto(packet(b"\x01\0"), delayed)
+        with self.assertRaises(socket.timeout):
+            direct.recv(4096)
+        self.quiet(client=direct)
+        self.proxy("close")
+        self.proxy("open", "--direct")
+        self.proxy_window.write_text(f"{time.clock_gettime(time.CLOCK_BOOTTIME)-61} direct\n")
+        self.quiet(client=direct)
+        self.quiet()
+
+    def test_direct_fallback_requires_a_list(self):
+        self.start(cidrs="", UOS_DISCOVERY_PROXY_WINDOW="true")
+        self.proxy("open", "--direct", fails=True)
+        self.proxy("close", "--direct", fails=True)
+        self.assertFalse(self.proxy_window.exists())
+
+    def test_temporary_direct_and_proxy_share_budget(self):
+        self.start(cidrs="127.0.0.2/32", UOS_DISCOVERY_PROXY_WINDOW="true")
+        self.proxy("open", "--direct")
+        direct = self.udp("127.0.0.2")
+        for _ in range(4):
+            self.exchange()
+            self.exchange(client=direct)
+        self.core.settimeout(0.2)
+        for client in (direct, self.client):
+            client.sendto(b"\x01\0\0\0", self.dest)
+            with self.assertRaises(socket.timeout):
+                self.core.recv(4096)
 
     def test_proxy_expiry_and_invalid_markers(self):
         self.start(cidrs="", UOS_DISCOVERY_PROXY_WINDOW="true")

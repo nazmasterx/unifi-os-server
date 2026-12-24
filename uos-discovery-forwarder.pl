@@ -92,12 +92,15 @@ my $enabled = $opt_in && defined($gateway) && valid_endpoint() &&
 # The timestamp belongs to this boot. Neither a wall-clock change nor
 # touching the file can extend the window. Recheck it before each reply.
 sub proxy_window {
+    my ($require_direct) = @_;
     return unless $enabled;
     my @st = lstat($marker);
     return unless @st && -f _ && $st[4] == $> && !($st[2] & 0077) && $st[7] <= 32;
     open my $fh, '<', $marker or return;
-    my $opened = do { local $/; <$fh> };
-    return unless defined $opened && $opened =~ /\A[0-9]+(?:\.[0-9]+)?\n\z/;
+    my $record = do { local $/; <$fh> };
+    return unless defined $record && $record =~ /\A([0-9]+(?:\.[0-9]+)?)( direct)?\n\z/;
+    my ($opened, $direct) = ($1, $2);
+    return if $require_direct && (!$direct || !@networks);
     my $now = clock_gettime(CLOCK_BOOTTIME);
     return unless $opened <= $now && $now < $opened + 60;
     return unless (bridge_gateway() // '') eq $gateway;
@@ -109,8 +112,9 @@ sub close_proxy {
 }
 
 if ($control) {
-    die "Usage: uos-discovery-proxy open|status|close\n"
-        unless @ARGV == 1 && $ARGV[0] =~ /\A(?:open|status|close)\z/;
+    my $direct = @ARGV == 2 && $ARGV[0] eq 'open' && $ARGV[1] eq '--direct';
+    die "Usage: uos-discovery-proxy open [--direct] | status | close\n"
+        unless $direct || (@ARGV == 1 && $ARGV[0] =~ /\A(?:open|status|close)\z/);
     if ($ARGV[0] eq 'close') {
         close_proxy();
         print "closed\n";
@@ -118,18 +122,23 @@ if ($control) {
     }
     die "Requires UOS_DISCOVERY_PROXY_WINDOW=true, a valid management endpoint, and one private eth0 gateway outside the trusted CIDRs\n"
         unless $enabled;
+    die "--direct requires explicit trusted UOS_DISCOVERY_CIDRS\n" if $direct && !@networks;
     my $opened = proxy_window();
+    die "Close the current window before changing discovery mode\n"
+        if $ARGV[0] eq 'open' && defined($opened) && !!$direct != defined(proxy_window(1));
     if ($ARGV[0] eq 'open' && !defined $opened) {
         close_proxy();
         sysopen my $fh, $marker, O_WRONLY | O_CREAT | O_EXCL, 0600 or die "Cannot open window: $!\n";
         $opened = clock_gettime(CLOCK_BOOTTIME);
-        print {$fh} "$opened\n" or die "Cannot write window: $!\n";
+        my $mode = $direct ? ' direct' : '';
+        print {$fh} "$opened$mode\n" or die "Cannot write window: $!\n";
         close $fh or die "Cannot save window: $!\n";
         warn "Any client forwarded by the shared gateway may discover this console for 60 seconds.\n";
     }
     if (defined $opened) {
-        printf "open via %s (%.1f seconds left)\n", inet_ntoa($gateway),
-            $opened + 60 - clock_gettime(CLOCK_BOOTTIME);
+        printf "open via %s (%.1f seconds left)%s\n", inet_ntoa($gateway),
+            $opened + 60 - clock_gettime(CLOCK_BOOTTIME),
+            defined(proxy_window(1)) ? ' with trusted direct replies' : '';
     } else {
         print "closed\n";
     }
@@ -215,6 +224,9 @@ sub forward {
             $proxy = proxy_window();
         } elsif (@networks && allowed($source)) {
             $strict = window_open();
+            # A client that probes the published IP first can get a reply
+            # on port 10001 even if Docker remaps its later broadcast reply.
+            $proxy = proxy_window(1) unless $strict;
         }
     }
     if (defined $proxy || $strict) {
@@ -229,7 +241,7 @@ sub forward {
         $select->add($socket);
         $pending{fileno($socket)} = {
             socket => $socket, peer => $sender, expected => $probes{$packet},
-            proxy => $proxy, expires => $now + 1
+            proxy => $proxy, direct => defined($proxy) && $source ne $gateway, expires => $now + 1
         };
         return;
     }
@@ -269,7 +281,7 @@ while (1) {
         next unless $port == $target_port && unpack('C', $ip) == 127;
         next if time >= $request->{expires};
         if (defined $request->{proxy}) {
-            my $active = proxy_window();
+            my $active = proxy_window($request->{direct});
             next unless defined $active && $active == $request->{proxy};
         } else {
             next unless window_open();
