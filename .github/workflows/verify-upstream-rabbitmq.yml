@@ -1,0 +1,223 @@
+name: Verify the maintainer's RabbitMQ readiness fix
+on:
+  push:
+    branches: [ci/verify-bridge-248]
+    paths: [.github/workflows/verify-upstream-rabbitmq.yml]
+
+permissions: {}
+jobs:
+  lab:
+    name: Synology profile on native ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04, cpu: x86_64 }
+          - { arch: arm64, runner: ubuntu-24.04-arm, cpu: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      ARCH: ${{ matrix.arch }}
+      CPU: ${{ matrix.cpu }}
+      REVISION: 544b3af3482af8639ce48d0293787fdf5389a406
+    steps:
+      - name: Build the unmodified upstream revision and verify Docker 24.0.2 and Compose 2.20.1
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          git init -q candidate
+          git -C candidate fetch -q --no-tags --depth=1 https://github.com/lemker/unifi-os-server.git "$REVISION"
+          git -C candidate checkout -q --detach FETCH_HEAD
+          test "$(git -C candidate rev-parse HEAD)" = "$REVISION"
+          grep -F 'APP_VERSION="6.0.24"' candidate/Dockerfile
+          docker build --network=none --pull --platform "linux/$ARCH" -t lab/upstream:local candidate
+          test "$(docker image inspect lab/upstream:local -f '{{.Architecture}}')" = "$ARCH"
+          # 24.0.2 predates the .sha256 sidecars. Compare each executable with
+          # the Docker Official Image, which is only unpacked and never run.
+          lab="$RUNNER_TEMP/udp24"
+          mkdir -p "$lab/config/cli-plugins" "$lab/check"
+          docker pull docker:24.0.2-dind
+          ref=$(docker create docker:24.0.2-dind)
+          trap 'docker rm -v "$ref" >/dev/null' EXIT
+
+          (
+            cd "$lab"
+            curl --proto '=https' -fsS --retry 3 --max-time 180 -o docker.tgz \
+              "https://download.docker.com/linux/static/stable/$CPU/docker-24.0.2.tgz"
+            sha256sum docker.tgz
+            tar --no-same-owner -xzf docker.tgz
+            for binary in docker/*; do
+              test -f "$binary" && test ! -L "$binary"
+              docker cp "$ref:/usr/local/bin/${binary##*/}" check/
+            done
+            (cd check && sha256sum *) > reference.sha256
+            (cd docker && sha256sum --check ../reference.sha256)
+            docker/dockerd --version
+            docker/docker --version
+          )
+          (
+            cd "$lab/config/cli-plugins"
+            url=https://github.com/docker/compose/releases/download/v2.20.1
+            file="docker-compose-linux-$CPU"
+            for asset in "$file" "$file.sha256"; do
+              curl -fsSL --proto '=https' --retry 3 -o "$asset" "$url/$asset"
+            done
+            echo "$(awk 'NR==1 {print $1}' "$file.sha256")  $file" | sha256sum -c -
+            mv "$file" docker-compose
+            chmod +x docker-compose
+          )
+          export DOCKER_CONFIG="$lab/config"
+          "$lab/docker/docker" compose version
+          "$lab/docker/docker" compose -f candidate/docker-compose.yaml config --format json > template.json
+          cat > configure.py <<'PY'
+          import json, pathlib
+          s = json.loads(pathlib.Path("template.json").read_text())["services"]["unifi-os-server"]
+          assert s["container_name"] == "unifi-os-server" and s["image"] == "ghcr.io/lemker/unifi-os-server:latest"
+          s["image"] = "lab/upstream:local"
+          s.pop("pids_limit", None)
+          s.pop("networks", None)
+          s["restart"] = "no"
+          s["extra_hosts"] = {"host.docker.internal":"127.0.0.1", "host.containers.internal":"host-gateway"}
+          s["healthcheck"]["start_period"] = "180s"
+          # Sample the same health command more often on the disposable VM.
+          s["healthcheck"]["interval"] = "10s"
+          s["stop_grace_period"] = "60s"
+          host = "192.0.2.203"
+          s["environment"].update(TZ="Europe/London", HARDWARE_PLATFORM="synology", UOS_SYSTEM_IP=host)
+          mounts = {"persistent":"/persistent", "var-log":"/var/log", "data":"/data",
+                    "srv":"/srv", "etc-rabbitmq-ssl":"/etc/rabbitmq/ssl"}
+          s["volumes"] = ["/sys/fs/cgroup:/sys/fs/cgroup:rw"] + [f"{k}:{v}" for k,v in mounts.items()]
+          s["ports"] = [f"{host}:11443:443/tcp", "8080:8080/tcp", "6789:6789/tcp",
+                        "3478:3478/udp", "5514:5514/udp", "10001:10002/udp"]
+          pathlib.Path("lab.json").write_text(json.dumps({"services":{"unifi-os-server":s}, "volumes":{k:{} for k in mounts}}))
+          PY
+          python3 configure.py
+      - name: Check RabbitMQ startup, vendor policies and listeners across three boots
+        run: |
+          set -Eeuo pipefail
+          phase=setup
+          trap 'echo "::error::Virtual lab stopped in $phase at line $LINENO"' ERR
+          lab="$RUNNER_TEMP/uos-engine"
+          mkdir -p "$lab"
+          sock="unix://$lab/docker.sock"
+          # Private point-to-point link. There is no default route on either side.
+          sudo ip netns add uos-server
+          sudo ip netns add uos-151
+          sudo ip link add lan0 netns uos-server type veth peer name client0 netns uos-151
+          sudo ip -n uos-server addr add 192.0.2.203/24 dev lan0
+          sudo ip -n uos-151 addr add 192.0.2.151/24 dev client0
+          sudo ip -n uos-server link set lan0 up
+          sudo ip -n uos-151 link set client0 up
+          for ns in uos-server uos-151; do
+            sudo ip -n "$ns" link set lo up
+            test -z "$(sudo ip -n "$ns" route show default)"
+          done
+          printf '{}\n' > "$lab/daemon.json"
+          # Enter only the network namespace. ip netns exec remounts sysfs
+          # and hides the cgroup mount required by the Docker daemon.
+          sudo nsenter --net=/run/netns/uos-server -- test -e /sys/fs/cgroup/cgroup.controllers
+          bin="$RUNNER_TEMP/udp24/docker"
+          proxy="$bin/docker-proxy"
+          sudo nsenter --net=/run/netns/uos-server -- env PATH="$bin:$PATH" "$bin/dockerd" --userland-proxy=true --userland-proxy-path="$proxy" --config-file "$lab/daemon.json" \
+            --host "$sock" --exec-root /run/uos-lab --data-root "$lab/data" \
+            --pidfile "$lab/docker.pid" --log-level warn > "$lab/daemon.log" 2>&1 &
+          engine=$!
+          d() { sudo env DOCKER_CONFIG="$RUNNER_TEMP/udp24/config" DOCKER_HOST="$sock" "$bin/docker" "$@"; }
+          client() { local id=$1; shift; sudo ip netns exec "uos-$id" "$@"; }
+          compose() { d compose -p unifi-os-server -f lab.json "$@"; }
+          for try in {1..45}; do
+            if d info >/dev/null 2>&1; then break; fi
+            if ! sudo kill -0 "$engine" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if ! d info >/dev/null 2>&1; then
+            tail -n 12 "$lab/daemon.log"
+            exit 1
+          fi
+          test "$(d info --format '{{.DockerRootDir}}')" = "$lab/data"
+          test -z "$(sudo ip -n uos-server route show default)"
+          d version --format 'Engine {{.Server.Version}} {{.Server.GitCommit}} {{.Server.Arch}}'
+          test "$(d version --format '{{.Server.Version}}')" = 24.0.2
+          test "$(d compose version --short | sed 's/^v//')" = 2.20.1
+          d info --format 'Kernel {{.KernelVersion}} cgroups {{.CgroupVersion}}'
+          docker image save lab/upstream:local | d image load
+          server=unifi-os-server
+          inside() { d exec "$server" "$@"; }
+          get() { inside systemctl show rabbitmq-server -p "$1" --value; }
+          check() {
+            inside systemctl is-system-running --quiet &&
+            inside systemctl is-active --quiet rabbitmq-server &&
+            inside systemctl is-active --quiet unifi-core &&
+            inside systemctl is-active --quiet unifi &&
+            test "$(inside curl -fsS --max-time 4 -o /dev/null -w '%{http_code}' http://127.0.0.1/api/ping)" = 204 &&
+            client 151 curl --noproxy '*' -kfsS --max-time 4 -o /dev/null https://192.0.2.203:11443/
+          }
+          printf '### UniFi OS 6.0.24 on %s\n\nUpstream `%s`. Five named volumes, Synology profile, isolated bridge.\n\n' "$ARCH" "$REVISION" >> "$GITHUB_STEP_SUMMARY"
+          last=''
+          for phase in initial recreate repeat; do
+            compose up -d --pull never --force-recreate
+            cid=$(d inspect -f '{{.Id}}' "$server")
+            test "$cid" != "$last"
+            last=$cid
+            test "$(d ps -aq | wc -l)" = 1
+            test "$(d inspect -f '{{.Image}}' "$server")" = "$(d image inspect lab/upstream:local -f '{{.Id}}')"
+            start=$SECONDS
+            until check >/dev/null 2>&1; do
+              if (( SECONDS-start > 210 )) || [[ "$(d inspect -f '{{.State.Running}}' "$server")" != true ]]; then
+                inside systemctl show unifi-core rabbitmq-server unifi -p Id -p ActiveState -p SubState -p NRestarts || true
+                exit 1
+              fi
+              sleep 3
+            done
+            elapsed=$((SECONDS-start))
+            printf '%s ready after %ss\n' "$phase" "$elapsed"
+            test "$(get Type)" = simple
+            get DropInPaths | grep -F '00-synology.conf'
+            post=$(get ExecStartPost)
+            echo "$post" | grep -Eo 'path=[^ ;]+|status=[^ ;]+'
+            [[ "$post" == *"await_startup"*"path=/usr/sbin/rabbitmqctl"* ]]
+            test "$(grep -o 'path=/usr/sbin/rabbitmqctl' <<< "$post" | wc -l)" = 2
+            test "$(grep -o 'status=0' <<< "$post" | wc -l)" -ge 3
+            inside timeout 30 rabbitmqctl -q await_startup
+            inside ss -lnt | grep -E ':(5671|5672) '
+            for port in 5671 5672; do
+              inside ss -lnt | grep -q ":${port} "
+            done
+            inside timeout 30 rabbitmqctl -q list_policies --formatter=json > "$lab/policies.json"
+            python3 - "$lab/policies.json" <<'PY'
+          import json,sys
+          with open(sys.argv[1]) as f:
+              policies=json.load(f)
+          print("Policies in the default vhost", len(policies))
+          print("Flow queue policy present", any(p.get("name")=="unifi-flow-queue-policy" for p in policies))
+          PY
+            identity=$(inside sha256sum /data/uos_uuid /data/unifi-core/config/unifi-core.crt)
+            if [[ "$phase" == initial ]]; then first=$identity; fi
+            test "$identity" = "$first"
+            pid=$(get MainPID)
+            test "$pid" -gt 0
+            for i in {1..5}; do
+              sleep 4
+              check
+              test "$(get MainPID)" = "$pid"
+              test "$(get NRestarts)" = 0
+              test "$(d inspect -f '{{.RestartCount}}' "$server")" = 0
+            done
+            echo "$phase passed with zero restarts and unchanged identity"
+            echo "- $phase passed. Ready in ${elapsed}s. Both post-start commands exited successfully. Zero restarts." >> "$GITHUB_STEP_SUMMARY"
+          done
+          compose down --timeout 60
+          test -z "$(d ps -aq)"
+      - name: Stop the isolated lab
+        if: always()
+        run: |
+          lab="$RUNNER_TEMP/uos-engine"
+          if [[ -S "$lab/docker.sock" ]]; then
+            sudo "$RUNNER_TEMP/udp24/docker/docker" -H "unix://$lab/docker.sock" rm -f unifi-os-server >/dev/null 2>&1 || true
+          fi
+          if [[ -s "$lab/docker.pid" ]]; then
+            pid=$(sudo cat "$lab/docker.pid")
+            if sudo ip netns pids uos-server | grep -Fxq "$pid"; then sudo kill -TERM "$pid" || true; fi
+          fi
+          sudo ip netns del uos-151 || true
+          sudo ip netns del uos-server || true
