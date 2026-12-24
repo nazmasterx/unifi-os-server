@@ -1,0 +1,1126 @@
+name: Check UniFi broadcast reflection on 4.4.302+ and Android
+on:
+  push:
+    branches: [ci/verify-bridge-248]
+    paths: [.github/workflows/loop44.yml]
+permissions:
+  actions: read
+jobs:
+  vm:
+    name: Gemini Lake archive and Android app UID
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    env:
+      FLAVOUR: geminilake
+      CPU: x86_64
+      ARCH: amd64
+      REVISION: 8d2dd5f2fd489e491fb2b2f04fd6e17591c78a84
+    steps:
+      # Reuse only the verified boot image from kernel44-lab.yml on this branch.
+      - name: Restore the exact guest kernel from the paired lab
+        uses: actions/cache/restore@v4
+        with:
+          path: out
+          key: kernel44-geminilake-vmnet-cg1-05
+          fail-on-cache-miss: true
+      - name: Check kernel identity and install QEMU
+        run: |
+          set -euo pipefail
+          echo 'e939525a84c69a876bc833d0e34ee850ae36194d7cc7c0079f926020745edd89  out/bzImage' | sha256sum -c -
+          echo 'b31a20d7c7d630640c1bf855a4873365afe20e1dea3c7060e8b2982ec744ae58  out/guest.config' | sha256sum -c -
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86
+      - name: Verify the exact AMD64 archive from run 51584116059
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          curl -fsSL --proto '=https' --retry 3 --max-time 240 -o release.zip \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/17766503435/zip"
+          echo '7aa1e976d1805d37b955ab79558fe71095afee0922465998fc409cde80a5eaa2  release.zip' | sha256sum -c -
+          unzip -q release.zip -d archive
+          cd archive
+          echo '99754e89714c2ccc417cc0f186f2be6c1f59ce4c7118a16953af05688543c206  unifi-os-server-amd64.tar.gz' | sha256sum -c -
+          test "$(tail -1 BUILD.txt)" = "unifi-os-server:6.0.24-discovery-8d2dd5f2"
+          test "$(head -1 BUILD.txt)" = "$REVISION"
+          cat BUILD.txt
+      - name: Verify the pinned Compose template, Docker 24.0.2 and Compose 2.20.1
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          git init -q candidate
+          git -C candidate fetch -q --no-tags --depth=1 https://github.com/nazmasterx/unifi-os-server.git "$REVISION"
+          git -C candidate checkout -q --detach FETCH_HEAD
+          test "$(git -C candidate rev-parse HEAD)" = "$REVISION"
+          grep -F 'APP_VERSION="6.0.24"' candidate/Dockerfile
+          # 24.0.2 predates the .sha256 sidecars. Compare each executable with
+          # the Docker Official Image, which is only unpacked and never run.
+          lab="$RUNNER_TEMP/udp24"
+          mkdir -p "$lab/config/cli-plugins" "$lab/check"
+          docker pull docker:24.0.2-dind
+          ref=$(docker create docker:24.0.2-dind)
+          trap 'docker rm -v "$ref" >/dev/null' EXIT
+
+          (
+            cd "$lab"
+            curl --proto '=https' -fsS --retry 3 --max-time 180 -o docker.tgz \
+              "https://download.docker.com/linux/static/stable/$CPU/docker-24.0.2.tgz"
+            sha256sum docker.tgz
+            tar --no-same-owner -xzf docker.tgz
+            for binary in docker/*; do
+              test -f "$binary" && test ! -L "$binary"
+              docker cp "$ref:/usr/local/bin/${binary##*/}" check/
+            done
+            (cd check && sha256sum *) > reference.sha256
+            (cd docker && sha256sum --check ../reference.sha256)
+            docker/dockerd --version
+            docker/docker --version
+          )
+          (
+            cd "$lab/config/cli-plugins"
+            url=https://github.com/docker/compose/releases/download/v2.20.1
+            file="docker-compose-linux-$CPU"
+            for asset in "$file" "$file.sha256"; do
+              curl -fsSL --proto '=https' --retry 3 -o "$asset" "$url/$asset"
+            done
+            echo "$(awk 'NR==1 {print $1}' "$file.sha256")  $file" | sha256sum -c -
+            mv "$file" docker-compose
+            chmod +x docker-compose
+          )
+          export DOCKER_CONFIG="$lab/config"
+          "$lab/docker/docker" compose version
+          "$lab/docker/docker" compose -f candidate/docker-compose.yaml config --format json > template.json
+      - name: Assemble an offline Debian disk and load the exact binaries
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/udp24"
+          sudo install -d -o root -g root -m 0755 rootfs
+          guest=$PWD/rootfs
+          # Use userspace that still supports the legacy cgroup hierarchy.
+          sudo apt-get install -y -qq --no-install-recommends debootstrap debian-archive-keyring
+          sudo debootstrap --arch=amd64 --variant=minbase --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
+            --include=perl,systemd-sysv,dbus,iproute2,iptables,kmod,python3,curl,procps,util-linux,conntrack,tcpdump,e2fsprogs,ca-certificates,diffutils,iputils-ping \
+            bullseye "$guest" https://deb.debian.org/debian >bootstrap.log 2>&1 || { tail -35 bootstrap.log; sudo tail -20 "$guest/debootstrap/debootstrap.log" || true; exit 1; }
+          tail -n 3 bootstrap.log
+          sudo chroot "$guest" update-alternatives --set iptables /usr/sbin/iptables-legacy
+          sudo chroot "$guest" update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy
+          sudo chroot "$guest" systemctl --version
+          sudo rm -f "$guest/etc/resolv.conf"
+          printf 'nameserver 127.0.0.1\n' | sudo tee "$guest/etc/resolv.conf"
+          sudo install -d "$guest/lab" "$guest/usr/local/lib/docker/cli-plugins" "$guest/etc/systemd/system/multi-user.target.wants"
+          sudo install -m 755 "$lab"/docker/* "$guest/usr/local/bin/"
+          sudo install -m 755 "$lab/config/cli-plugins/docker-compose" "$guest/usr/local/lib/docker/cli-plugins/"
+          sudo install -m 644 candidate/docker-compose.yaml "$guest/lab/compose.yml"
+          sudo rm -f "$guest"/{.dockerenv,run/.containerenv,etc/machine-id,var/lib/dbus/machine-id}
+          sudo touch "$guest/etc/machine-id"
+          echo 'uos-lab' | sudo tee "$guest/etc/hostname"
+          printf '127.0.0.1 localhost uos-lab\n::1 localhost\n' | sudo tee "$guest/etc/hosts"
+          sudo ln -sf /dev/null "$guest/etc/systemd/system/serial-getty@ttyS0.service"
+          sudo ln -sf /dev/null "$guest/etc/systemd/system/getty@tty1.service"
+          cat > guest-tests.sh <<'LAB'
+          #!/bin/bash
+          # Only for the disposable QEMU guest. Everything here runs without a NIC.
+          set -Eeuo pipefail
+          unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+          export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+          export LC_ALL=C
+          phase=preflight
+          trap 'echo "Guest test stopped in $phase, line $LINENO, exit $?" >&2' ERR
+          test "$EUID" = 0
+          test "$(uname -m)" = x86_64
+          case "$(uname -r)" in 4.4.302|4.4.302+|4.4.302-*) ;; *) echo "Unexpected kernel $(uname -r)" >&2; exit 1 ;; esac
+          test -z "$(ip route show default)"
+          test -z "$(ip -6 route show default 2>/dev/null || true)"
+          # Linux may pre-create dormant tunnel devices even with QEMU -nic none.
+          ip -o link show
+          test -z "$(ls /sys/class/net | grep -Ev '^(lo|sit0|tunl0|ip6tnl0|gre0|gretap0|ip6gre0|ip6gretap0|erspan0|ip6erspan0)$' || true)"
+          test ! -S /var/run/docker.sock
+          test ! -e /sys/fs/cgroup/cgroup.controllers
+          grep -q ' cgroup ' /proc/mounts
+          if grep -q ' cgroup2 ' /proc/mounts; then
+            echo "Unexpected hybrid cgroup mount" >&2
+            exit 1
+          fi
+          uname -a
+          cat /proc/cgroups
+          cat /proc/1/cgroup
+          grep ' cgroup ' /proc/mounts
+          iptables --version
+          iptables --version | grep -F "(legacy)"
+          test -s /lab/compose.yml
+          test -s /lab/images.tar
+          ARCH=amd64
+          lab=$(mktemp -d /run/uos-test.XXXXXX)
+          cd "$lab"
+          GITHUB_STEP_SUMMARY="$lab/summary.txt"
+          docker compose version
+          docker compose -f /lab/compose.yml config --format json > template.json
+          cat > client.py <<'PY'
+          """Run inside one isolated test LAN client namespace. Only the MAC goes to stdout."""
+          import argparse
+          import ipaddress
+          import socket
+          import struct
+          import sys
+
+          HOST = "192.0.2.203"
+          PROBES = (("01000000", "0100"), ("02080000", "0209"))
+          INVALID = (("010000", None), ("0208000000", None), ("02070000", None))
+
+
+          def validate(packet, header, port):
+              if packet[:2] != bytes.fromhex(header) or int.from_bytes(packet[2:4], "big") != len(packet) - 4:
+                  raise ValueError("incorrect response opcode or payload length")
+              fields, pos = {}, 4
+              while pos < len(packet):
+                  tag, size = struct.unpack_from("!BH", packet, pos)
+                  pos += 3
+                  if pos + size > len(packet):
+                      raise ValueError(f"truncated TLV {tag}")
+                  fields.setdefault(tag, []).append(packet[pos:pos + size])
+                  pos += size
+              if b"UOSSERVER" not in fields.get(12, []) + fields.get(21, []):
+                  raise ValueError("missing UOSSERVER model")
+              mac, = fields.get(1, [])
+              if len(mac) != 6:
+                  raise ValueError("invalid MAC")
+              for tag in (2, 47):
+                  if fields.get(tag) != [mac + socket.inet_aton(HOST)]:
+                      raise ValueError(f"incorrect MAC or advertised address in TLV {tag}")
+              if fields.get(15) != [struct.pack("!HH", 1, port)]:
+                  raise ValueError(f"expected HTTPS port {port}")
+              return mac
+
+
+          PY
+          cat > mobile-client.py <<'PY'
+          """Exercise one real socket per session on the offline VM switch."""
+          import hashlib, http.client, socket, ssl, sys, time
+          from pathlib import Path
+          from client import HOST, PROBES, validate
+
+          address = '192.0.2.' + sys.argv[1]
+          name = sys.argv[2]
+          assert address in ('192.0.2.151', '192.0.2.152')
+          assert not {x for _,x in socket.if_nameindex()} - {
+              "lo","lan0","sit0","tunl0","ip6tnl0","gre0","gretap0","ip6gre0","ip6gretap0","erspan0","ip6erspan0"}
+          pin = Path("leaf")
+          identity = Path("console")
+
+
+          def check_https(initial=False):
+              # In this sealed guest the first TLS leaf is sampled independently
+              # before discovery opens. Require that exact leaf before sending HTTP.
+              ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+              ctx.check_hostname = False
+              ctx.verify_mode = ssl.CERT_NONE
+              c = http.client.HTTPSConnection(HOST, 11443, timeout=6, context=ctx)
+              try:
+                  c.connect()
+                  leaf = hashlib.sha256(c.sock.getpeercert(binary_form=True)).digest()
+                  if initial:
+                      assert not pin.exists()
+                      pin.write_bytes(leaf)
+                  assert leaf == pin.read_bytes(), 'console TLS leaf changed'
+                  c.request("GET", "/", headers={"Connection":"close"})
+                  status = c.getresponse().status
+                  assert status in (200,301,302,303,307,308), status
+                  return status
+              finally:
+                  c.close()
+
+
+          if name == 'pin':
+              print('Pinned lab HTTPS endpoint before probing, status', check_https(True))
+              sys.exit(0)
+          port = int(sys.argv[3])
+          with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+              sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+              sock.bind((address,port))
+              for leg in sys.argv[4:]:
+                  mode, expectation = leg.split("/")
+                  assert mode in ("direct","broadcast") and expectation in ("published","translated","quiet")
+                  dest = HOST if mode == "direct" else "255.255.255.255"
+                  ports = []
+                  for q,header in PROBES:
+                      sock.settimeout(1.5 if expectation != "quiet" else 1.05)
+                      sock.sendto(bytes.fromhex(q), (dest,10001))
+                      try:
+                          data, peer = sock.recvfrom(65535)
+                      except socket.timeout:
+                          if expectation != "quiet":
+                              print("MISSING",name,leg,q,flush=True)
+                          ports.append(0)
+                          print("MOBILE_DATA",name+"-p"+str(port),q,0,"-")
+                          continue
+                      assert expectation != "quiet" and peer[0] == HOST, (name,leg,q,peer)
+                      assert peer[1] >= 1024 and (peer[1] == 10001) == (expectation == "published"), (name,leg,q,peer)
+                      mac = validate(data,header,11443)
+                      if not identity.exists():
+                          identity.write_bytes(mac)
+                      assert identity.read_bytes() == mac
+                      ports.append(peer[1])
+                      print("MOBILE_DATA",name+"-p"+str(port),q,peer[1],data.hex())
+                  sock.settimeout(.15)
+                  try:
+                      extra, peer = sock.recvfrom(65535)
+                  except socket.timeout:
+                      pass
+                  else:
+                      raise AssertionError((name,"unexpected extra packet",peer))
+                  https = check_https() if any(ports) else '-'
+                  print("PATH",name,address,port,leg,ports,"pinned HTTPS",https,flush=True)
+                  time.sleep(.65)
+          PY
+          cat > configure.py <<'PY'
+          import json, os, pathlib, sys
+          phase = sys.argv[1]
+          s = json.loads(pathlib.Path("template.json").read_text())["services"]["unifi-os-server"]
+          assert s["container_name"] == "unifi-os-server" and s["image"] == "ghcr.io/lemker/unifi-os-server:latest"
+          s["image"] = "lab/candidate:local"
+          s.pop("pids_limit", None)
+          s.pop("networks", None)
+          s["restart"] = "unless-stopped"
+          s["extra_hosts"] = {"host.docker.internal":"127.0.0.1", "host.containers.internal":"host-gateway"}
+          s["healthcheck"]["start_period"] = "180s"
+          # Sample the same health command more often on the disposable VM.
+          s["healthcheck"]["interval"] = "10s"
+          s["stop_grace_period"] = "60s"
+          host = "192.0.2.203"
+          s["environment"].update(TZ="Europe/London", HARDWARE_PLATFORM="synology", UOS_SYSTEM_IP=host)
+          mounts = {"persistent":"/persistent", "var-log":"/var/log", "data":"/data",
+                    "srv":"/srv", "etc-rabbitmq-ssl":"/etc/rabbitmq/ssl"}
+          mounts.update({"var-lib-unifi":"/var/lib/unifi", "var-lib-mongodb":"/var/lib/mongodb"})
+          s["volumes"] = ["/sys/fs/cgroup:/sys/fs/cgroup:rw"] + [f"{k}:{v}" for k,v in mounts.items()]
+          s["ports"] = [f"{host}:11443:443/tcp", "8080:8080/tcp", "6789:6789/tcp",
+                        "3478:3478/udp", "5514:5514/udp", "10001:10002/udp"]
+          assert phase in ("strict","control","shared")
+          networks = "192.0.2.151/32" + (",172.16.0.0/12" if phase == "strict" else "")
+          s["environment"].update(UOS_MANAGEMENT_IP=host, UOS_MANAGEMENT_PORT="11443",
+                                  UOS_DISCOVERY_PROXY_WINDOW=str(phase != "strict").lower(),
+                                  UOS_DISCOVERY_LOOPBACK=str(phase != "control").lower(),
+                                  UOS_DISCOVERY_CIDRS=networks)
+          pathlib.Path("lab.json").write_text(json.dumps({"services":{"unifi-os-server":s}, "volumes":{k:{} for k in mounts}}))
+          PY
+          phase=setup
+          sock="unix://$lab/docker.sock"
+          d() { env DOCKER_HOST="$sock" docker "$@"; }
+          finish() {
+            local rc=$?
+            trap - EXIT ERR
+            set +e
+            if [[ $rc -ne 0 ]]; then
+              echo "Guest failure in $phase, status $rc"
+              if [[ -S "$lab/docker.sock" ]]; then
+                timeout 10 env DOCKER_HOST="$sock" docker ps -a
+                timeout 10 env DOCKER_HOST="$sock" docker logs --tail 60 unifi-os-server 2>&1 |
+                  grep -Eiv 'cookie|token|password|credential|UUID|BEGIN |PRIVATE KEY' | cut -c1-250
+              fi
+              if [[ -f "$lab/daemon.log" ]]; then tail -n 25 "$lab/daemon.log"; fi
+              df -h /
+              dmesg | tail -n 16
+            fi
+            if [[ -s "$lab/summary.txt" ]]; then cat "$lab/summary.txt"; fi
+            if [[ -n "${engine:-}" ]] && kill -0 "$engine" 2>/dev/null; then
+              kill -TERM "$engine"
+              wait "$engine"
+            fi
+            exit "$rc"
+          }
+          trap finish EXIT
+          # All test traffic stays on an internal switch with no physical uplink.
+          ip netns add uos-switch
+          ip -n uos-switch link add sw type bridge
+          ip -n uos-switch link set sw up
+          for end in server 151 152; do
+            ns=uos-$end
+            last=$end
+            if [[ "$end" == server ]]; then last=203; fi
+            ip netns add "$ns"
+            # Move each end independently for old rtnetlink implementations.
+            ip link add "p-$end" type veth peer name "c-$end"
+            ip link set "p-$end" netns uos-switch
+            ip link set "c-$end" netns "$ns"
+            ip -n "$ns" link set "c-$end" name lan0
+            ip -n uos-switch link set "p-$end" master sw
+            ip -n uos-switch link set "p-$end" up
+            ip -n "$ns" addr add "192.0.2.$last/24" dev lan0
+            ip -n "$ns" link set lan0 up
+            ip -n "$ns" link set lo up
+            test -z "$(ip -n "$ns" route show default)"
+          done
+          printf '{}\n' > "$lab/daemon.json"
+          # Enter only the network namespace. ip netns exec remounts sysfs
+          # and hides the cgroup mount required by the Docker daemon.
+          nsenter --net=/run/netns/uos-server -- test -r /sys/fs/cgroup/devices/devices.list
+          proxy=$(readlink -f "$(command -v docker-proxy)")
+          nsenter --net=/run/netns/uos-server -- dockerd --userland-proxy=true --userland-proxy-path="$proxy" --config-file "$lab/daemon.json" \
+            --host "$sock" --exec-root /run/uos-lab --data-root /var/lib/docker --exec-opt native.cgroupdriver=cgroupfs \
+            --pidfile "$lab/docker.pid" --log-level warn > "$lab/daemon.log" 2>&1 &
+          engine=$!
+          client() { local id=$1; shift; ip netns exec "uos-$id" "$@"; }
+          compose() { d compose --ansi never -p unifi-os-server -f lab.json "$@" >compose.log 2>&1 || { tail -25 compose.log; return 1; }; }
+          for try in {1..45}; do
+            if d info >/dev/null 2>&1; then break; fi
+            if ! kill -0 "$engine" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if ! d info >/dev/null 2>&1; then
+            tail -n 12 "$lab/daemon.log"
+            exit 1
+          fi
+          test "$(d info --format '{{.DockerRootDir}}')" = /var/lib/docker
+          test -z "$(ip -n uos-server route show default)"
+          d version --format 'Engine {{.Server.Version}} {{.Server.GitCommit}} {{.Server.Arch}}'
+          test "$(d version --format '{{.Server.Version}}')" = 24.0.2
+          test "$(d compose version --short | sed 's/^v//')" = 2.20.1
+          d info --format 'Kernel {{.KernelVersion}} cgroups {{.CgroupVersion}}'
+          d info --format 'Driver {{.Driver}}, cgroup driver {{.CgroupDriver}}'
+          test "$(d info --format '{{.CgroupVersion}}')" = 1
+          test "$(d info --format '{{.CgroupDriver}}')" = cgroupfs
+          test "$(d info --format '{{.KernelVersion}}')" = "$(uname -r)"
+          test -z "$(d ps -aq)"
+          phase=load
+          d image load -q -i /lab/images.tar
+          server=unifi-os-server
+          d image tag unifi-os-server:6.0.24-discovery-8d2dd5f2 lab/candidate:local
+          expected=$(d image inspect lab/candidate:local -f '{{.Id}}')
+          echo "Loaded AMD64 archive $expected"
+          test "$expected" = sha256:0950066e318c82bc7c2dfb0ee49834c7c4688bb0e46ae6ff0f1f1bc5d7ab34c0
+          exec_lab() { d exec "$server" "$@"; }
+          probe() { local id=$1; shift; client "$id" python3 mobile-client.py "$id" "$@"; }
+          window() { exec_lab uos-discovery-proxy "$@"; }
+          for phase in strict control shared; do
+            python3 configure.py "$phase"
+            compose up -d --pull never --force-recreate
+            test "$(d ps -aq | wc -l)" = 1
+            test "$(d inspect -f '{{.Image}}' "$server")" = "$expected"
+            test "$(d inspect -f '{{.HostConfig.Privileged}}' "$server")" = false
+            gw=$(d inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' "$server")
+            python3 -c 'import ipaddress as i,sys; assert i.ip_address(sys.argv[1]) in i.ip_network("172.16.0.0/12")' "$gw"
+            test "$(d inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Destination}}{{end}}{{end}}' "$server" | grep -c '^/')" = 7
+            echo "Boot $phase gateway $gw, seven persistent mounts"
+            started=$SECONDS
+            until exec_lab sh -ec '
+              systemctl is-system-running --quiet
+              for svc in unifi-core unifi uos-discovery-client uos-discovery-forwarder postgresql@14-main rabbitmq-server ulp-go; do
+                systemctl is-active --quiet "$svc"
+              done
+              test "$(curl -fsS -w "%{http_code}" --max-time 3 -o /dev/null http://127.0.0.1/api/ping)" = 204
+              ss -lnt | grep -q ":8080 "
+              ss -lnt | grep -q ":8443 "
+            ' >/dev/null 2>&1 && [[ "$(d inspect -f '{{.State.Health.Status}}' "$server")" == healthy ]] &&
+              client 151 curl --noproxy '*' -kfSs --max-time 6 -o /dev/null https://192.0.2.203:11443/; do
+              if (( SECONDS-started > 260 )); then
+                exec_lab systemctl --failed --no-pager
+                exit 1
+              fi
+              sleep 4
+            done
+            echo "Ready $phase after $((SECONDS-started)) seconds"
+            exec_lab test ! -e /run/uos-discovery-window
+            exec_lab test ! -e /run/uos-discovery-proxy
+            main=$(exec_lab systemctl show uos-discovery-client -p MainPID --value)
+            test "$main" -gt 1
+            exec_lab grep -Fq /usr/bin/uos-discovery-client "/proc/$main/maps"
+            exec_lab systemctl show -p FragmentPath -p DropInPaths -p NRestarts uos-discovery-client
+            d logs "$server" 2>&1 | grep -Ei 'Local handling enabled|Keeping the original UniFi discovery launch|Setting APP_VERSION|Setting APP_MODEL' || true
+            if exec_lab grep -Fq /usr/local/lib/uos-discovery-loop.so "/proc/$main/maps"; then
+              test "$phase" = shared
+              echo 'SCOPE verified discovery client loaded the loopback library'
+            else
+              test "$phase" != shared
+              echo "SCOPE original launch verified in $phase"
+            fi
+            if [[ $phase == strict ]]; then
+              probe 151 pin
+              probe 151 defaultClosed 42100 direct/quiet broadcast/quiet
+              exec_lab touch /run/uos-discovery-window
+              if window open; then echo 'unexpected shared window'; exit 1; fi
+              probe 151 trustedDirectFirst 42101 direct/published broadcast/quiet
+              probe 151 trustedBroadcastFirst 42102 broadcast/quiet direct/published
+              probe 152 excludedDirectFirst 42103 direct/quiet broadcast/quiet
+              probe 152 excludedBroadcastFirst 42104 broadcast/quiet direct/quiet
+              exec_lab rm -f /run/uos-discovery-window
+              probe 151 strictClosed 42101 direct/quiet
+            elif [[ $phase == control ]]; then
+              # Identical image and shared mode with only loopback handling off.
+              window open --direct
+              sleep 20
+              baseline=$(window status)
+              echo "CONTROL idle, loopback off, $baseline"
+              grep -Eq '[(][1-9][0-9]?/32 probes used[)]' <<<"$baseline"
+              window close
+            else
+              window open --direct
+              sleep 20
+              idle=$(window status)
+              echo "CONTROL idle, loopback on, $idle"
+              [[ $idle == open* && $idle != *"probes used"* ]]
+              window close
+              matrix() {
+                probe 151 broadcastAllowed 42200 broadcast/published
+                probe 152 broadcastExcluded 42200 broadcast/published
+                probe 151 mixedDirectFirst 42201 direct/published broadcast/translated
+                probe 151 mixedBroadcastFirst 42202 broadcast/published direct/published
+                probe 152 otherDirectFirst 42201 direct/quiet broadcast/translated
+                probe 152 otherBroadcastFirst 42202 broadcast/published direct/published
+                # Same device, different local port immediately after a directed flow.
+                probe 151 separateDirect 42203 direct/published
+                probe 151 freshBroadcast 42204 broadcast/published
+                probe 151 fixedDirectFirst 10001 direct/published broadcast/translated
+                probe 152 fixedBroadcastFirst 10001 broadcast/published direct/published
+              }
+              window open
+              probe 151 proxyDirectFirst 42300 direct/quiet broadcast/translated
+              probe 151 proxyBroadcastFirst 42301 broadcast/published direct/published
+              probe 151 proxyFreshSocket 42302 broadcast/published
+              window close
+              # Keep only UDP port and length diagnostics inside this sealed guest.
+              pid=$(d inspect -f '{{.State.Pid}}' "$server")
+              nsenter -t "$pid" -n tcpdump -i any -p -l -nn -q -tt -s 48 'udp and (port 10001 or port 10002)' >udp.log 2>summary.log &
+              monitor=$!
+              sleep 1.1
+              # Keep the original uninterrupted sequence, including the two identical
+              # client ports. Record all attempts, even those beyond the shared budget.
+              window open --direct
+              date +%s.%N >started
+              {
+                matrix
+                probe 151 fillOne 43110 direct/published
+                probe 151 fillTwo 43111 direct/quiet
+                sleep 1.2
+                probe 151 exhausted 43119 direct/quiet
+              } >trial.log
+              window status | grep -F 'with trusted direct replies (32/32 probes used)'
+              date +%s.%N >ended
+              window close
+              date +%s.%N >closed
+              sleep 14
+              kill -INT "$monitor"
+              wait "$monitor"
+              tail -4 summary.log
+              grep -F '0 packets dropped by kernel' summary.log
+              sed -n '/^PATH /s/^PATH /LOAD /p; /^MISSING /s/^MISSING /LIMIT /p' trial.log
+              cat > pressure-check.py <<'PY'
+          from pathlib import Path
+          from collections import Counter
+
+          # Account for every input and response at the container's network boundary.
+          # No packet data is used. Only directions, addresses, lengths and port numbers.
+          gateway = '172.18.0.1.'
+          container = '172.18.0.2.'
+          client = '192.0.2.151.'
+          untrusted = '192.0.2.152.'
+          traffic=[]
+          loops=[]
+          multicast=[]
+          restored=[]
+          start,end,closed=(float(Path(f).read_text()) for f in ("started","ended","closed"))
+          for row in Path('udp.log').read_text().splitlines():
+              cols=row.split()
+              if len(cols)<10 or cols[1] not in ('lo','eth0') or cols[3]!='IP' or cols[7]!='UDP,':
+                  continue
+              t,d,src,dst,size=float(cols[0]),cols[2],cols[4],cols[6].rstrip(':'),int(cols[-1])
+              if t>=closed and cols[1]=='eth0' and d=='Out' and dst=='255.255.255.255.10001' and size==4:
+                  restored.append(src)
+              if start<=t<=end:
+                  if cols[1]=='lo':
+                      if dst=='127.255.255.255.10001' and src.startswith(container) and size==4:
+                          loops.append(src)
+                      continue
+                  if d=='Out' and dst=='233.89.188.1.10001' and size==4:
+                      multicast.append(src)
+                  traffic.append((t,d,src,dst,size))
+
+          inputs=[]
+          outputs=[]
+          local=[]
+          returned=[]
+          for t,d,src,dst,size in traffic:
+              if d=='In' and dst==container+'10002' and size==4 and not src.startswith(untrusted):
+                  assert src.startswith((client,gateway)),src
+                  inputs.append((t,src))
+              if d=='Out' and src==container+'10002':
+                  assert size>4
+                  outputs.append((t,dst))
+              if d=='Out' and dst=='255.255.255.255.10001' and size==4:
+                  local.append((t,src))
+              if d=='In' and src==gateway+'10001' and dst.startswith(container) and size>4:
+                  returned.append((t,dst))
+          print('QUOTA eligible',len(inputs),'replies',len(outputs),'originated inside',len(local),'reflected replies',len(returned))
+          print('REFLECTION local',len(loops),'multicast',len(multicast),'broadcasts after closure',len(restored))
+          assert len(outputs)==32 and len(inputs)==36
+          assert not local and not returned
+          assert loops and Counter(loops)==Counter(multicast)
+          assert set(restored) & set(multicast)
+          assert Counter(src for _,src in inputs[:32])==Counter(dst for _,dst in outputs)
+          assert outputs[-1][0] < inputs[32][0], 'a later probe got a slot ahead of an earlier one'
+          print('QUOTA first 32 requests answered, remaining probes received no reply')
+          trial=Path('trial.log').read_text().splitlines()
+          delivered=sum(row.startswith("MOBILE_DATA ") and not row.endswith(" -") for row in trial)
+          assert sum(row.startswith("MOBILE_DATA ") for row in trial)==38
+          print('QUOTA external replies',delivered,'plus self replies',len(returned),'total',delivered+len(returned))
+          assert delivered==32 and not any(row.startswith("MISSING ") for row in trial)
+          assert inputs[-1][0]-outputs[-1][0]>1
+          for i in (30,31,32,33):
+              print('QUOTA attempt',i,'from',inputs[i-1][1],'reply',i<=32)
+          PY
+              if python3 pressure-check.py; then echo 'QUOTA validated'; else tail -160 udp.log; exit 1; fi
+              window open --direct
+              probe 151 recovered 43119 direct/published | sed '/^MOBILE_DATA /d; s/^PATH /RECOVERY /'
+              window close
+              sleep 1.2
+              # Repeat all 30 eligible probes in a single unbroken window.
+              # This is the source for the Android replay. Any unexpected timeout fails CI.
+              window open --direct
+              matrix
+              window status | grep -F 'with trusted direct replies (30/32 probes used)'
+              window close
+              probe 151 sharedClosed 42202 broadcast/quiet direct/quiet
+              # A separate program inside this sealed lab container must still
+              # use the gateway and count towards the shared limit.
+              window open
+              exec_lab perl -MIO::Socket::INET -e '
+                my $s=IO::Socket::INET->new(Proto=>"udp",LocalAddr=>"172.18.0.2",Broadcast=>1) or die $!;
+                $s->send(pack("N",0x01000000),0,Socket::sockaddr_in(10001,Socket::inet_aton("255.255.255.255"))) or die $!;
+                sleep 1;'
+              window status | grep -F '(1/32 probes used)'
+              echo 'SCOPE other program still consumes one probe through Docker'
+              window close
+              # Retain the original sequence above. Retest both fixed-port orders
+              # in a separate fresh window without changing the container.
+              window open --direct
+              for round in 1 2 3; do
+                probe 151 "repeatDirect$round" 10001 direct/published broadcast/translated | grep -v '^MOBILE_DATA '
+                probe 152 "repeatBroadcast$round" 10001 broadcast/published direct/published | grep -v '^MOBILE_DATA '
+              done
+              window close
+              # Leave the marker in place and require the original destination
+              # to resume after natural expiry without any service restart.
+              window open
+              sleep 61
+              test "$(window status)" = closed
+              exec_lab test -f /run/uos-discovery-proxy
+              timeout -k 3 22 nsenter -t "$pid" -n tcpdump -i eth0 -p -nn -q -c 1 -s 48 'udp and dst host 255.255.255.255 and dst port 10001 and udp[4:2] = 12' >expired.log
+              grep -Fq '255.255.255.255.10001:' expired.log
+              test "$(exec_lab systemctl show uos-discovery-client -p MainPID --value)" = "$main"
+              echo 'SCOPE original broadcast destination restored after natural expiry'
+              window close
+            fi
+            test "$(d inspect -f '{{.RestartCount}}' "$server")" = 0
+            for unit in uos-discovery-forwarder rabbitmq-server unifi-core uos-discovery-client; do
+              test "$(exec_lab systemctl show "$unit" -p NRestarts --value)" = 0
+            done
+            exec_lab systemctl is-system-running --quiet
+            echo "PASS $phase one container, zero restarts"
+          done
+          compose down --timeout 60
+          test -z "$(d ps -aq)"
+          LAB
+          bash -n guest-tests.sh
+          sudo install -m 755 guest-tests.sh "$guest/lab/guest-tests.sh"
+          cat > run-guest <<'RUN'
+          #!/bin/bash
+          set -u
+          exec >/dev/ttyS0 2>&1
+          echo "UOS_GUEST_START"
+          uname -r
+          systemctl --version
+          nproc
+          if [[ "$(uname -r)" == 4.4.302+ ]]; then
+            zcat /proc/config.gz | grep -E '^CONFIG_(SYNO_NF_NAT_WORKAROUND|SYNO_CGROUP_SKIP_MEMCG|CGROUPS|CGROUP_DEVICE|MEMCG|CGROUP_CPUACCT|BLK_CGROUP)='
+          fi
+          grep -m1 'model name' /proc/cpuinfo || true
+          if grep -qw avx /proc/cpuinfo; then
+            echo "Unexpected AVX support"
+            rc=1
+          else
+            echo "No AVX advertised"
+            cd /lab || exit 1
+            bash /lab/guest-tests.sh
+            rc=$?
+          fi
+          printf '\nUOS_GUEST_RESULT=%s\n' "$rc"
+          sync
+          systemctl --force --force poweroff
+          RUN
+          sudo install -m 755 run-guest "$guest/lab/run-guest"
+          sudo tee "$guest/etc/systemd/system/uos-lab.service" <<'SERVICE'
+          [Unit]
+          Description=Offline UniFi OS compatibility suite
+          After=local-fs.target systemd-journald.service systemd-remount-fs.service
+          [Service]
+          Type=simple
+          Delegate=yes
+          TasksMax=infinity
+          ExecStart=/lab/run-guest
+          StandardOutput=tty
+          StandardError=tty
+          TTYPath=/dev/ttyS0
+          SERVICE
+          sudo ln -s ../uos-lab.service "$guest/etc/systemd/system/multi-user.target.wants/uos-lab.service"
+          sudo install -m 644 archive/unifi-os-server-amd64.tar.gz "$guest/lab/images.tar"
+          # Build directly into a sparse file. No host partitions or network interfaces.
+          truncate -s 20G lab.raw
+          sudo mkfs.ext4 -q -F -O ^orphan_file,^metadata_csum_seed,^metadata_csum,^64bit -d "$guest" lab.raw
+          sudo chown "$(id -u):$(id -g)" lab.raw
+          df -h .
+      - name: Check per-client restrictions, both probe orders and TLS in the offline VM
+        run: |
+          set -euo pipefail
+          (cd out && sha256sum -c SHA256SUMS && cat source.txt)
+          qemu=(qemu-system-x86_64)
+          accel=tcg
+          if [[ -c /dev/kvm ]]; then
+            accel=kvm
+            if [[ ! -w /dev/kvm ]]; then
+              # Give only this unprivileged process access to the runner's KVM group.
+              qemu=(sudo -n setpriv --reuid="$(id -u)" --regid="$(id -g)" --groups="$(stat -c %g /dev/kvm)" --no-new-privs qemu-system-x86_64)
+            fi
+          fi
+          echo "QEMU acceleration $accel"
+          # Mask AVX. Four logical processors, a dedicated guest disk, no LAN connection.
+          cmdline="root=/dev/vda rootfstype=ext4 rw console=ttyS0,115200 panic=1 loglevel=6 systemd.show_status=no systemd.unified_cgroup_hierarchy=0 systemd.legacy_systemd_cgroup_controller=1 cgroup_enable=memory swapaccount=1 net.ifnames=0"
+          touch serial.log
+          (sleep 170; if ! grep -q UOS_GUEST_START serial.log; then echo "::error::No guest startup marker"; if [[ -s vm.pid ]]; then kill -TERM "$(cat vm.pid)" || true; fi; fi) &
+          guard=$!
+          trap 'kill "$guard" 2>/dev/null || true' EXIT
+          timeout -k 10 2100 "${qemu[@]}" -accel "$accel" -cpu Nehalem -m 4096 -smp 4 \
+            -kernel out/bzImage -append "$cmdline" -pidfile vm.pid -nic none -display none -monitor none -serial stdio \
+            -device virtio-rng-pci -drive file=lab.raw,format=raw,if=virtio -no-reboot 2>&1 | \
+            stdbuf -oL tr -d '\r' | tee serial.log | sed -u '/MOBILE_DATA/d;s/^/guest | /'
+          if [[ "$FLAVOUR" == geminilake ]]; then
+            grep -Fxq 'Kernel 4.4.302+ cgroups 1' serial.log
+            grep -Fxq 'CONFIG_SYNO_NF_NAT_WORKAROUND=y' serial.log
+            grep -Fxq 'CONFIG_SYNO_CGROUP_SKIP_MEMCG=y' serial.log
+          fi
+          grep -Fxq 'UOS_GUEST_RESULT=0' serial.log
+          grep -q '^PASS strict ' serial.log
+          grep -q '^PASS control ' serial.log
+          grep -q '^PASS shared ' serial.log
+          sed -n 's/^MOBILE_DATA //p' serial.log > sessions.txt
+          echo "Trace contains $(wc -l < sessions.txt) individual VM probes"
+          grep '^MISSING ' serial.log >missing.log || true
+          echo "Unexpected timeouts $(wc -l < missing.log)"
+          test "$(wc -l < sessions.txt)" = 68
+          test "$(cut -d' ' -f1 sessions.txt | sort -u | wc -l)" = 20
+          # Reclaim this job's disposable guest before loading the SDK.
+          sudo rm -f lab.raw
+          sudo rm -rf "$PWD/rootfs"
+          docker image rm docker:24.0.2-dind
+          {
+            echo "### Gemini Lake guest, Docker 24.0.2 and Compose 2.20.1"
+            echo "Image built from $REVISION. No external NIC. Test clients on an internal switch."
+            echo '~~~'
+            grep -E '^(Kernel |Driver |Engine |No AVX|Boot |Ready |Pinned |PASS |QUOTA |CONTROL |REFLECTION |RECOVERY |SCOPE |PATH )' serial.log
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Identify the synthetic guest trace
+        run: sha256sum sessions.txt
+      - name: Save only the synthetic probe trace for repeat client checks
+        uses: actions/cache/save@v4
+        with:
+          path: sessions.txt
+          key: discovery-ports-${{ github.run_id }}
+      - name: Replay the VM datagrams on a desktop JVM
+        run: |
+          set -euo pipefail
+          cat > MobileProbe.java <<'JAVA'
+          // Replay a VM trace on loopback. This measures socket behaviour, not the UniFi app's policy.
+          import java.io.BufferedReader;
+          import java.io.FileInputStream;
+          import java.io.InputStreamReader;
+          import java.net.DatagramPacket;
+          import java.net.DatagramSocket;
+          import java.net.InetAddress;
+          import java.net.SocketTimeoutException;
+          import java.nio.ByteBuffer;
+          import java.nio.charset.StandardCharsets;
+          import java.util.Arrays;
+          import java.util.HashMap;
+          import java.util.HashSet;
+          import java.util.LinkedHashMap;
+          import java.util.Map;
+          import java.util.Set;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public final class MobileProbe {
+              private static final int PORT = 10001;
+              private static final int MAX_UDP = 65507;
+              private static final byte[] ADDRESS = {(byte) 192, 0, 2, (byte) 203};
+              private static final byte[] MODEL = "UOSSERVER".getBytes(StandardCharsets.US_ASCII);
+              private static final byte[] V1 = {1, 0, 0, 0};
+              private static final byte[] V2 = {2, 8, 0, 0};
+              private final InetAddress loopback, handset;
+              private final Map<Integer, DatagramSocket> senders = new HashMap<Integer, DatagramSocket>();
+              private byte[] identity;
+
+              private MobileProbe() throws Exception {
+                  handset = InetAddress.getByAddress(new byte[] {127, 0, 0, 2});
+                  loopback = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+              }
+
+              private static void check(boolean ok, String reason) {
+                  if (!ok) throw new IllegalArgumentException(reason);
+              }
+
+              private static byte[] unhex(String s) {
+                  check(s.length() > 0 && s.length() <= 2 * MAX_UDP && s.length() % 2 == 0, "bad packet length");
+                  byte[] out = new byte[s.length() / 2];
+                  for (int i = 0; i < out.length; i++) {
+                      int hi = Character.digit(s.charAt(i * 2), 16);
+                      int lo = Character.digit(s.charAt(i * 2 + 1), 16);
+                      check(hi >= 0 && lo >= 0, "bad packet encoding");
+                      out[i] = (byte) (hi * 16 + lo);
+                  }
+                  return out;
+              }
+
+              private static int u16(byte[] b, int i) {
+                  return ((b[i] & 255) << 8) | (b[i + 1] & 255);
+              }
+
+              private ByteBuffer decode(byte[] query, byte[] packet) {
+                  int opcode = Arrays.equals(query, V1) ? 0x0100 : Arrays.equals(query, V2) ? 0x0209 : -1;
+                  check(packet.length >= 4 && u16(packet, 0) == opcode &&
+                        u16(packet, 2) == packet.length - 4, "invalid reply header");
+                  byte[][] fields = new byte[256][];
+                  boolean model = false;
+                  for (int pos = 4; pos < packet.length;) {
+                      check(pos + 3 <= packet.length, "truncated TLV header");
+                      int tag = packet[pos] & 255;
+                      int size = u16(packet, pos + 1);
+                      pos += 3;
+                      check(pos + size <= packet.length, "truncated TLV value");
+                      if (tag == 12 || tag == 21) {
+                          model |= Arrays.equals(MODEL, Arrays.copyOfRange(packet, pos, pos + size));
+                      } else if (tag == 1 || tag == 2 || tag == 47 || tag == 15) {
+                          check(fields[tag] == null, "duplicate required TLV");
+                          fields[tag] = Arrays.copyOfRange(packet, pos, pos + size);
+                      }
+                      pos += size;
+                  }
+                  check(model, "unexpected model");
+                  byte[] mac = fields[1];
+                  check(mac != null && mac.length == 6, "missing or invalid MAC");
+                  byte[] endpoint = Arrays.copyOf(mac, 10);
+                  System.arraycopy(ADDRESS, 0, endpoint, 6, ADDRESS.length);
+                  check(Arrays.equals(endpoint, fields[2]) && Arrays.equals(endpoint, fields[47]),
+                        "incorrect advertised address or MAC");
+                  byte[] https = fields[15];
+                  check(https != null && https.length == 4 && u16(https, 0) == 1 && u16(https, 2) == 11443,
+                        "incorrect HTTPS endpoint");
+                  if (identity == null) identity = mac;
+                  check(Arrays.equals(identity, mac), "console MAC changed");
+                  return ByteBuffer.wrap(mac);
+              }
+
+              private static final class Sample {
+                  final byte[] query, reply;
+                  final int source;
+                  Sample(String[] row) {
+                      query = unhex(row[1]);
+                      check(row[2].matches("[0-9]{1,5}"), "bad source port");
+                      source = Integer.parseInt(row[2]);
+                      check(source == 0 || (source >= 1024 && source <= 65535), "bad source port");
+                      check((source == 0) == row[3].equals("-"), "invalid quiet marker");
+                      reply = source == 0 ? null : unhex(row[3]);
+                  }
+              }
+
+              private static Map<String, List<Sample>> read(String path) throws Exception {
+                  Map<String, List<Sample>> sessions = new LinkedHashMap<String, List<Sample>>();
+                  try (BufferedReader input = new BufferedReader(new InputStreamReader(
+                          new FileInputStream(path), StandardCharsets.US_ASCII))) {
+                      String line;
+                      while ((line = input.readLine()) != null) {
+                          line = line.trim();
+                          if (line.isEmpty() || line.startsWith("#")) continue;
+                          String[] row = line.split("\\s+");
+                          check(row.length == 4 && row[0].matches("[A-Za-z0-9_.-]+"), "invalid trace row");
+                          if (!sessions.containsKey(row[0])) sessions.put(row[0], new ArrayList<Sample>());
+                          sessions.get(row[0]).add(new Sample(row));
+                      }
+                  }
+                  check(!sessions.isEmpty(), "empty trace");
+                  return sessions;
+              }
+
+              private void bindSender(int port) throws Exception {
+                  if (!senders.containsKey(port)) senders.put(port, new DatagramSocket(port, loopback));
+              }
+
+              // Check both endpoints and the full datagram, including any unexpected trailing bytes.
+              private DatagramPacket receive(DatagramSocket socket, int source, byte[] payload) throws Exception {
+                  socket.setSoTimeout(payload == null ? 80 : 1500);
+                  byte[] buffer = new byte[payload == null ? 1 : payload.length + 1];
+                  DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+                  try {
+                      socket.receive(packet);
+                  } catch (SocketTimeoutException timeout) {
+                      if (payload == null) return null;
+                      throw timeout;
+                  }
+                  check(payload != null, "unexpected delivery on quiet or filtered probe");
+                  InetAddress peer = socket.getLocalAddress().equals(handset) ? loopback : handset;
+                  check(peer.equals(packet.getAddress()) && packet.getPort() == source, "wrong UDP peer");
+                  check(Arrays.equals(payload, Arrays.copyOf(buffer, packet.getLength())), "payload changed");
+                  return packet;
+              }
+
+              private void session(String name, List<Sample> probes) throws Exception {
+                  int local = Integer.parseInt(name.substring(name.lastIndexOf("-p") + 2));
+                  check(local >= 1024 && local <= 65535, "invalid client port");
+                  int original = 0, alternate = 0, quiet = 0;
+                  bindSender(PORT);
+                  for (Sample p : probes) {
+                      if (p.source == 0) {
+                          quiet++;
+                      } else {
+                          bindSender(p.source);
+                          if (p.source == PORT) original++;
+                          else alternate++;
+                      }
+                  }
+                  int permissive = 0, strict = 0, connected = 0;
+                  Set<ByteBuffer> all = new HashSet<ByteBuffer>();
+                  Set<ByteBuffer> filtered = new HashSet<ByteBuffer>();
+                  Set<ByteBuffer> pinned = new HashSet<ByteBuffer>();
+                  for (boolean pin : new boolean[] {false, true}) {
+                      try (DatagramSocket client = new DatagramSocket(local, handset)) {
+                          if (pin) client.connect(loopback, PORT);
+                          for (Sample p : probes) {
+                              client.send(new DatagramPacket(p.query, p.query.length, loopback, PORT));
+                              receive(senders.get(PORT), client.getLocalPort(), p.query);
+                              // Always send captured replies, even on the connected pass.
+                              if (p.reply != null) {
+                                  senders.get(p.source).send(new DatagramPacket(
+                                      p.reply, p.reply.length, handset, client.getLocalPort()));
+                              }
+                              boolean drop = pin && p.source != PORT;
+                              DatagramPacket packet = receive(client, p.source, drop ? null : p.reply);
+                              if (packet == null) continue;
+                              ByteBuffer mac = decode(p.query, Arrays.copyOf(packet.getData(), packet.getLength()));
+                              if (pin) {
+                                  connected++;
+                                  pinned.add(mac);
+                              } else {
+                                  permissive++;
+                                  all.add(mac);
+                                  if (packet.getPort() == PORT) {
+                                      strict++;
+                                      filtered.add(mac);
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  check(permissive == original + alternate && strict == original && connected == original,
+                        "delivery counts do not match trace");
+                  check(all.size() == (permissive == 0 ? 0 : 1) && filtered.size() == (original == 0 ? 0 : 1)
+                        && pinned.equals(filtered), "console deduplication mismatch");
+                  System.out.println("MOBILE case=" + name + " probes=" + probes.size()
+                          + " permissive=" + permissive + " strict=" + strict + " connected=" + connected
+                          + " alternate=" + alternate + " quiet=" + quiet + " consoles=" + all.size()
+                          + " strictConsoles=" + filtered.size() + " connectedConsoles=" + pinned.size());
+              }
+
+              public static void main(String[] args) throws Exception {
+                  check(args.length == 1, "usage: MobileProbe TRACE");
+                  Map<String, List<Sample>> sessions = read(args[0]);
+                  MobileProbe test = new MobileProbe();
+                  try {
+                      for (Map.Entry<String, List<Sample>> entry : sessions.entrySet()) {
+                          test.session(entry.getKey(), entry.getValue());
+                      }
+                  } finally {
+                      for (DatagramSocket socket : test.senders.values()) socket.close();
+                  }
+                  System.out.println("MOBILE PASS sessions=" + sessions.size());
+              }
+          }
+          JAVA
+          mkdir classes
+          javac --release 8 -d classes MobileProbe.java
+          java -cp classes MobileProbe sessions.txt | tee java-result.txt
+          grep -x 'MOBILE PASS sessions=20' java-result.txt
+      - name: Compare Android UDP sockets with the JVM on the same trace
+        run: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK required}}
+          image='system-images;android-35;google_apis;x86_64'
+          tools="$sdk/cmdline-tools/latest/bin"
+          stat -c 'KVM mode %a group %g' /dev/kvm
+          kvm=$(stat -c %g /dev/kvm)
+          [[ -c /dev/kvm && -n $kvm && -s "$sdk/licenses/android-sdk-license" ]]
+          if [[ $kvm == 0 ]]; then
+              test -w /dev/kvm
+              kvm=$(id -g)
+          fi
+          # Install only missing packages under the runner's existing licences. Never accept prompts.
+          packages=()
+          [[ -x "$sdk/emulator/emulator" ]] || packages+=(emulator)
+          [[ -x "$sdk/platform-tools/adb" ]] || packages+=(platform-tools)
+          [[ -x "$sdk/build-tools/35.0.0/d8" ]] || packages+=('build-tools;35.0.0')
+          [[ -f "$sdk/platforms/android-35/android.jar" ]] || packages+=('platforms;android-35')
+          [[ -f "$sdk/system-images/android-35/google_apis/x86_64/system.img" ]] || packages+=("$image")
+          if (( ${#packages[@]} )); then
+              timeout 600 "$tools/sdkmanager" --sdk_root="$sdk" "${packages[@]}" </dev/null
+          fi
+          work=$(mktemp -d)
+          ns="mobile-$$"
+          cleanup() {
+              if [[ -e /run/netns/$ns ]]; then
+                  sudo ip netns pids "$ns" | xargs -r sudo kill -KILL 2>/dev/null || true
+                  sudo ip netns del "$ns"
+              fi
+              rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          export ANDROID_AVD_HOME="$work/avd"
+          mkdir "$ANDROID_AVD_HOME"
+          printf 'no\n' | "$tools/avdmanager" create avd --name lab --package "$image" --device pixel_6
+          echo "AVD created"
+          # This test-only APK, its trace, the signing key and all emulator data die with $work.
+          build="$sdk/build-tools/35.0.0"
+          platform="$sdk/platforms/android-35/android.jar"
+          mkdir "$work/assets" "$work/classes"
+          cp sessions.txt "$work/assets/"
+          { echo 'package lab.uos.mobile;'; cat MobileProbe.java; } >"$work/MobileProbe.java"
+          cat >"$work/AndroidManifest.xml" <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="lab.uos.mobile">
+              <uses-sdk android:minSdkVersion="35" android:targetSdkVersion="35"/>
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:debuggable="true" android:testOnly="true" android:allowBackup="false">
+                  <activity android:name=".ProbeActivity" android:exported="true"/>
+              </application>
+          </manifest>
+          XML
+          cat >"$work/ProbeActivity.java" <<'JAVA'
+          package lab.uos.mobile;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import java.io.*;
+
+          public final class ProbeActivity extends Activity {
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  new Thread(new Runnable() { public void run() { probe(); } }).start();
+              }
+
+              private void probe() {
+                  File pending = new File(getFilesDir(), "pending");
+                  File trace = new File(getFilesDir(), "sessions.txt");
+                  try (PrintStream report = new PrintStream(pending, "UTF-8")) {
+                      PrintStream saved = System.out;
+                      try {
+                          System.setOut(report);
+                          try (InputStream in = getAssets().open("sessions.txt");
+                               OutputStream out = new FileOutputStream(trace)) {
+                              byte[] block = new byte[8192];
+                              int n;
+                              while ((n = in.read(block)) != -1) out.write(block, 0, n);
+                          }
+                          if (android.os.Process.myUid() < 10000) throw new IllegalStateException();
+                          MobileProbe.main(new String[] {trace.getPath()});
+                      } catch (Throwable failure) {
+                          report.println("ERROR " + failure.getClass().getName());
+                      } finally {
+                          System.setOut(saved);
+                      }
+                  } catch (IOException unavailable) {
+                      return; // The runner has a bounded wait for a complete report.
+                  }
+                  pending.renameTo(new File(getFilesDir(), "result.txt"));
+              }
+          }
+          JAVA
+          javac --release 8 -classpath "$platform" -d "$work/classes" "$work"/{MobileProbe,ProbeActivity}.java
+          "$build/d8" --min-api 35 --lib "$platform" --output "$work" "$work"/classes/lab/uos/mobile/*.class
+          "$build/aapt2" link -I "$platform" --manifest "$work/AndroidManifest.xml" \
+              -A "$work/assets" -o "$work/unsigned.apk"
+          (cd "$work" && zip -q -0 unsigned.apk classes.dex)
+          "$build/zipalign" 4 "$work/unsigned.apk" "$work/aligned.apk"
+          LAB_PASS=$(head -c 24 /dev/urandom | base64)
+          export LAB_PASS
+          keytool -genkeypair -alias lab -keyalg RSA -keysize 2048 -validity 1 -dname 'CN=Local test' \
+              -keystore "$work/test.p12" -storetype PKCS12 -storepass:env LAB_PASS >/dev/null 2>&1
+          "$build/apksigner" sign --ks "$work/test.p12" --ks-pass env:LAB_PASS \
+              --out "$work/probe.apk" "$work/aligned.apk"
+          unset LAB_PASS
+          rm -f "$work/test.p12"
+          "$build/apksigner" verify "$work/probe.apk"
+          echo "Lab APK verified"
+          # Neither the emulator nor adb has an uplink. Only these child processes get KVM access.
+          sudo ip netns add "$ns"
+          sudo ip -n "$ns" link set lo up
+          sudo ip netns exec "$ns" setpriv --reuid="$(id -u)" --regid="$(id -g)" --groups="$kvm" \
+              --no-new-privs env -i HOME="$work" ANDROID_HOME="$sdk" ANDROID_AVD_HOME="$ANDROID_AVD_HOME" \
+              PATH="$sdk/platform-tools:/usr/sbin:/usr/bin:/bin" timeout -k 10 360 bash -seuo pipefail <<'ANDROID'
+          [[ -r /dev/kvm && -w /dev/kvm && $(ip -o link | wc -l) -eq 1 ]]
+          adb start-server </dev/null
+          "$ANDROID_HOME/emulator/emulator" -avd lab -port 5554 -no-window -no-audio -no-boot-anim \
+              -no-snapshot -no-metrics -gpu swiftshader_indirect -accel on -cores 2 -memory 2048 \
+              >"$HOME/emulator.log" 2>&1 </dev/null &
+          emu=$!
+          device() { adb -s emulator-5554 "$@" </dev/null; }
+          trap 'if (( $? )); then grep -Ei "boot completed|fatal|failure" "$HOME/emulator.log" | tail -8 || true; fi; device emu kill >/dev/null 2>&1 || true' EXIT
+          timeout 120 adb -s emulator-5554 wait-for-device </dev/null
+          until [[ $(device shell getprop sys.boot_completed | tr -d '\r') == 1 ]]; do
+              kill -0 "$emu"
+              sleep 2
+          done
+          api=$(device shell getprop ro.build.version.sdk | tr -d '\r')
+          abi=$(device shell getprop ro.product.cpu.abi | tr -d '\r')
+          echo "Android API=$api ABI=$abi"
+          [[ $api == 35 && $abi == x86_64 ]]
+          # Wait for package and credential-protected app data on this fresh offline emulator.
+          for ready in {1..30}; do
+              if device shell cmd user is-user-unlocked 0 2>/dev/null | tr -d '\r' | grep -qx true; then break; fi
+              sleep 1
+          done
+          device install --no-incremental -t "$HOME/probe.apk"
+          uid=$(device shell run-as lab.uos.mobile id -u | tr -d '\r')
+          [[ $uid =~ ^[0-9]+$ && $uid -ge 10000 && $uid -lt 20000 ]]
+          echo "Android lab test app UID=$uid"
+          device shell am start -W -n lab.uos.mobile/.ProbeActivity
+          for attempt in {1..90}; do
+              # adb can exit before the app has atomically published its private report.
+              # A successful shell call alone says nothing about the report contents.
+              if device shell run-as lab.uos.mobile cat files/result.txt 2>/dev/null \
+                  | tr -d '\r' >"$HOME/android-result.txt"; then
+                  if grep -qx 'MOBILE PASS sessions=20' "$HOME/android-result.txt"; then break; fi
+                  if grep -E '^ERROR ' "$HOME/android-result.txt" >&2; then exit 1; fi
+              fi
+              sleep 1
+          done
+          grep -qx 'MOBILE PASS sessions=20' "$HOME/android-result.txt" || { echo 'Android report incomplete' >&2; exit 1; }
+          ANDROID
+          grep '^MOBILE ' java-result.txt >"$work/reference"
+          grep '^MOBILE ' "$work/android-result.txt" >"$work/actual"
+          grep -q '^MOBILE PASS sessions=' "$work/actual"
+          diff -u "$work/reference" "$work/actual"
+          cat "$work/actual"
+          {
+            echo '### Android API 35, test app socket replay'
+            echo 'Only isolated loopback traffic with the observed ports and response payloads. No official UniFi client or account was used.'
+            echo '~~~'
+            cat "$work/actual"
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Enforce zero missed responses below the limit and in all fixed-port repeats
+        if: always()
+        run: |
+          grep -q "^QUOTA validated$" serial.log
+          grep -Fq '(32/32 probes used)' serial.log
+          grep -Fq '(30/32 probes used)' serial.log
+          grep -q '^REFLECTION local ' serial.log
+          grep -q '^SCOPE other program ' serial.log
+          test -e missing.log
+          if test -s missing.log; then cat missing.log; exit 1; fi
