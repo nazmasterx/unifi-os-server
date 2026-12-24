@@ -1,0 +1,413 @@
+name: Android app replay of verified VM packets
+on:
+  push:
+    branches: [ci/verify-bridge-248]
+    paths: [.github/workflows/mobile44-replay.yml]
+permissions: {}
+jobs:
+  android:
+    name: Test app using the original offline VM trace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 17
+    steps:
+      - name: Restore only the synthetic trace
+        uses: actions/cache/restore@v4
+        with:
+          path: sessions.txt
+          key: discovery-ports-51578620576
+          fail-on-cache-miss: true
+      - name: Verify the VM trace hash
+        run: |
+          set -euo pipefail
+          echo '700c067a6528cb4c247e81bb0fac79cacef3c9473a6e92df9e6636c5fdfae422  sessions.txt' | sha256sum -c -
+          test "$(wc -l < sessions.txt)" = 68
+          echo "Guest matrix from https://github.com/nazmasterx/unifi-os-server/actions/runs/51578620576" >> "$GITHUB_STEP_SUMMARY"
+      - name: Replay the VM datagrams on a desktop JVM
+        run: |
+          set -euo pipefail
+          cat > MobileProbe.java <<'JAVA'
+          // Replay a VM trace on loopback. This measures socket behaviour, not the UniFi app's policy.
+          import java.io.BufferedReader;
+          import java.io.FileInputStream;
+          import java.io.InputStreamReader;
+          import java.net.DatagramPacket;
+          import java.net.DatagramSocket;
+          import java.net.InetAddress;
+          import java.net.SocketTimeoutException;
+          import java.nio.ByteBuffer;
+          import java.nio.charset.StandardCharsets;
+          import java.util.Arrays;
+          import java.util.HashMap;
+          import java.util.HashSet;
+          import java.util.LinkedHashMap;
+          import java.util.Map;
+          import java.util.Set;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public final class MobileProbe {
+              private static final int PORT = 10001;
+              private static final int MAX_UDP = 65507;
+              private static final byte[] ADDRESS = {(byte) 192, 0, 2, (byte) 203};
+              private static final byte[] MODEL = "UOSSERVER".getBytes(StandardCharsets.US_ASCII);
+              private static final byte[] V1 = {1, 0, 0, 0};
+              private static final byte[] V2 = {2, 8, 0, 0};
+              private final InetAddress loopback, handset;
+              private final Map<Integer, DatagramSocket> senders = new HashMap<Integer, DatagramSocket>();
+              private byte[] identity;
+
+              private MobileProbe() throws Exception {
+                  handset = InetAddress.getByAddress(new byte[] {127, 0, 0, 2});
+                  loopback = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+              }
+
+              private static void check(boolean ok, String reason) {
+                  if (!ok) throw new IllegalArgumentException(reason);
+              }
+
+              private static byte[] unhex(String s) {
+                  check(s.length() > 0 && s.length() <= 2 * MAX_UDP && s.length() % 2 == 0, "bad packet length");
+                  byte[] out = new byte[s.length() / 2];
+                  for (int i = 0; i < out.length; i++) {
+                      int hi = Character.digit(s.charAt(i * 2), 16);
+                      int lo = Character.digit(s.charAt(i * 2 + 1), 16);
+                      check(hi >= 0 && lo >= 0, "bad packet encoding");
+                      out[i] = (byte) (hi * 16 + lo);
+                  }
+                  return out;
+              }
+
+              private static int u16(byte[] b, int i) {
+                  return ((b[i] & 255) << 8) | (b[i + 1] & 255);
+              }
+
+              private ByteBuffer decode(byte[] query, byte[] packet) {
+                  int opcode = Arrays.equals(query, V1) ? 0x0100 : Arrays.equals(query, V2) ? 0x0209 : -1;
+                  check(packet.length >= 4 && u16(packet, 0) == opcode &&
+                        u16(packet, 2) == packet.length - 4, "invalid reply header");
+                  byte[][] fields = new byte[256][];
+                  boolean model = false;
+                  for (int pos = 4; pos < packet.length;) {
+                      check(pos + 3 <= packet.length, "truncated TLV header");
+                      int tag = packet[pos] & 255;
+                      int size = u16(packet, pos + 1);
+                      pos += 3;
+                      check(pos + size <= packet.length, "truncated TLV value");
+                      if (tag == 12 || tag == 21) {
+                          model |= Arrays.equals(MODEL, Arrays.copyOfRange(packet, pos, pos + size));
+                      } else if (tag == 1 || tag == 2 || tag == 47 || tag == 15) {
+                          check(fields[tag] == null, "duplicate required TLV");
+                          fields[tag] = Arrays.copyOfRange(packet, pos, pos + size);
+                      }
+                      pos += size;
+                  }
+                  check(model, "unexpected model");
+                  byte[] mac = fields[1];
+                  check(mac != null && mac.length == 6, "missing or invalid MAC");
+                  byte[] endpoint = Arrays.copyOf(mac, 10);
+                  System.arraycopy(ADDRESS, 0, endpoint, 6, ADDRESS.length);
+                  check(Arrays.equals(endpoint, fields[2]) && Arrays.equals(endpoint, fields[47]),
+                        "incorrect advertised address or MAC");
+                  byte[] https = fields[15];
+                  check(https != null && https.length == 4 && u16(https, 0) == 1 && u16(https, 2) == 11443,
+                        "incorrect HTTPS endpoint");
+                  if (identity == null) identity = mac;
+                  check(Arrays.equals(identity, mac), "console MAC changed");
+                  return ByteBuffer.wrap(mac);
+              }
+
+              private static final class Sample {
+                  final byte[] query, reply;
+                  final int source;
+                  Sample(String[] row) {
+                      query = unhex(row[1]);
+                      check(row[2].matches("[0-9]{1,5}"), "bad source port");
+                      source = Integer.parseInt(row[2]);
+                      check(source == 0 || (source >= 1024 && source <= 65535), "bad source port");
+                      check((source == 0) == row[3].equals("-"), "invalid quiet marker");
+                      reply = source == 0 ? null : unhex(row[3]);
+                  }
+              }
+
+              private static Map<String, List<Sample>> read(String path) throws Exception {
+                  Map<String, List<Sample>> sessions = new LinkedHashMap<String, List<Sample>>();
+                  try (BufferedReader input = new BufferedReader(new InputStreamReader(
+                          new FileInputStream(path), StandardCharsets.US_ASCII))) {
+                      String line;
+                      while ((line = input.readLine()) != null) {
+                          line = line.trim();
+                          if (line.isEmpty() || line.startsWith("#")) continue;
+                          String[] row = line.split("\\s+");
+                          check(row.length == 4 && row[0].matches("[A-Za-z0-9_.-]+"), "invalid trace row");
+                          if (!sessions.containsKey(row[0])) sessions.put(row[0], new ArrayList<Sample>());
+                          sessions.get(row[0]).add(new Sample(row));
+                      }
+                  }
+                  check(!sessions.isEmpty(), "empty trace");
+                  return sessions;
+              }
+
+              private void bindSender(int port) throws Exception {
+                  if (!senders.containsKey(port)) senders.put(port, new DatagramSocket(port, loopback));
+              }
+
+              // Check both endpoints and the full datagram, including any unexpected trailing bytes.
+              private DatagramPacket receive(DatagramSocket socket, int source, byte[] payload) throws Exception {
+                  socket.setSoTimeout(payload == null ? 80 : 1500);
+                  byte[] buffer = new byte[payload == null ? 1 : payload.length + 1];
+                  DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+                  try {
+                      socket.receive(packet);
+                  } catch (SocketTimeoutException timeout) {
+                      if (payload == null) return null;
+                      throw timeout;
+                  }
+                  check(payload != null, "unexpected delivery on quiet or filtered probe");
+                  InetAddress peer = socket.getLocalAddress().equals(handset) ? loopback : handset;
+                  check(peer.equals(packet.getAddress()) && packet.getPort() == source, "wrong UDP peer");
+                  check(Arrays.equals(payload, Arrays.copyOf(buffer, packet.getLength())), "payload changed");
+                  return packet;
+              }
+
+              private void session(String name, List<Sample> probes) throws Exception {
+                  int local = Integer.parseInt(name.substring(name.lastIndexOf("-p") + 2));
+                  check(local >= 1024 && local <= 65535, "invalid client port");
+                  int original = 0, alternate = 0, quiet = 0;
+                  bindSender(PORT);
+                  for (Sample p : probes) {
+                      if (p.source == 0) {
+                          quiet++;
+                      } else {
+                          bindSender(p.source);
+                          if (p.source == PORT) original++;
+                          else alternate++;
+                      }
+                  }
+                  int permissive = 0, strict = 0, connected = 0;
+                  Set<ByteBuffer> all = new HashSet<ByteBuffer>();
+                  Set<ByteBuffer> filtered = new HashSet<ByteBuffer>();
+                  Set<ByteBuffer> pinned = new HashSet<ByteBuffer>();
+                  for (boolean pin : new boolean[] {false, true}) {
+                      try (DatagramSocket client = new DatagramSocket(local, handset)) {
+                          if (pin) client.connect(loopback, PORT);
+                          for (Sample p : probes) {
+                              client.send(new DatagramPacket(p.query, p.query.length, loopback, PORT));
+                              receive(senders.get(PORT), client.getLocalPort(), p.query);
+                              // Always send captured replies, even on the connected pass.
+                              if (p.reply != null) {
+                                  senders.get(p.source).send(new DatagramPacket(
+                                      p.reply, p.reply.length, handset, client.getLocalPort()));
+                              }
+                              boolean drop = pin && p.source != PORT;
+                              DatagramPacket packet = receive(client, p.source, drop ? null : p.reply);
+                              if (packet == null) continue;
+                              ByteBuffer mac = decode(p.query, Arrays.copyOf(packet.getData(), packet.getLength()));
+                              if (pin) {
+                                  connected++;
+                                  pinned.add(mac);
+                              } else {
+                                  permissive++;
+                                  all.add(mac);
+                                  if (packet.getPort() == PORT) {
+                                      strict++;
+                                      filtered.add(mac);
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  check(permissive == original + alternate && strict == original && connected == original,
+                        "delivery counts do not match trace");
+                  check(all.size() == (permissive == 0 ? 0 : 1) && filtered.size() == (original == 0 ? 0 : 1)
+                        && pinned.equals(filtered), "console deduplication mismatch");
+                  System.out.println("MOBILE case=" + name + " probes=" + probes.size()
+                          + " permissive=" + permissive + " strict=" + strict + " connected=" + connected
+                          + " alternate=" + alternate + " quiet=" + quiet + " consoles=" + all.size()
+                          + " strictConsoles=" + filtered.size() + " connectedConsoles=" + pinned.size());
+              }
+
+              public static void main(String[] args) throws Exception {
+                  check(args.length == 1, "usage: MobileProbe TRACE");
+                  Map<String, List<Sample>> sessions = read(args[0]);
+                  MobileProbe test = new MobileProbe();
+                  try {
+                      for (Map.Entry<String, List<Sample>> entry : sessions.entrySet()) {
+                          test.session(entry.getKey(), entry.getValue());
+                      }
+                  } finally {
+                      for (DatagramSocket socket : test.senders.values()) socket.close();
+                  }
+                  System.out.println("MOBILE PASS sessions=" + sessions.size());
+              }
+          }
+          JAVA
+          mkdir classes
+          javac --release 8 -d classes MobileProbe.java
+          java -cp classes MobileProbe sessions.txt | tee java-result.txt
+          grep -x 'MOBILE PASS sessions=20' java-result.txt
+      - name: Compare Android UDP sockets with the JVM on the same trace
+        run: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK required}}
+          image='system-images;android-35;google_apis;x86_64'
+          tools="$sdk/cmdline-tools/latest/bin"
+          stat -c 'KVM mode %a group %g' /dev/kvm
+          kvm=$(stat -c %g /dev/kvm)
+          [[ -c /dev/kvm && -n $kvm && -s "$sdk/licenses/android-sdk-license" ]]
+          if [[ $kvm == 0 ]]; then
+              test -w /dev/kvm
+              kvm=$(id -g)
+          fi
+          # Install only missing packages under the runner's existing licences. Never accept prompts.
+          packages=()
+          [[ -x "$sdk/emulator/emulator" ]] || packages+=(emulator)
+          [[ -x "$sdk/platform-tools/adb" ]] || packages+=(platform-tools)
+          [[ -x "$sdk/build-tools/35.0.0/d8" ]] || packages+=('build-tools;35.0.0')
+          [[ -f "$sdk/platforms/android-35/android.jar" ]] || packages+=('platforms;android-35')
+          [[ -f "$sdk/system-images/android-35/google_apis/x86_64/system.img" ]] || packages+=("$image")
+          if (( ${#packages[@]} )); then
+              timeout 600 "$tools/sdkmanager" --sdk_root="$sdk" "${packages[@]}" </dev/null
+          fi
+          work=$(mktemp -d)
+          ns="mobile-$$"
+          cleanup() {
+              if [[ -e /run/netns/$ns ]]; then
+                  sudo ip netns pids "$ns" | xargs -r sudo kill -KILL 2>/dev/null || true
+                  sudo ip netns del "$ns"
+              fi
+              rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          export ANDROID_AVD_HOME="$work/avd"
+          mkdir "$ANDROID_AVD_HOME"
+          printf 'no\n' | "$tools/avdmanager" create avd --name lab --package "$image" --device pixel_6
+          echo "AVD created"
+          # This test-only APK, its trace, the signing key and all emulator data die with $work.
+          build="$sdk/build-tools/35.0.0"
+          platform="$sdk/platforms/android-35/android.jar"
+          mkdir "$work/assets" "$work/classes"
+          cp sessions.txt "$work/assets/"
+          { echo 'package lab.uos.mobile;'; cat MobileProbe.java; } >"$work/MobileProbe.java"
+          cat >"$work/AndroidManifest.xml" <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="lab.uos.mobile">
+              <uses-sdk android:minSdkVersion="35" android:targetSdkVersion="35"/>
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:debuggable="true" android:testOnly="true" android:allowBackup="false">
+                  <activity android:name=".ProbeActivity" android:exported="true"/>
+              </application>
+          </manifest>
+          XML
+          cat >"$work/ProbeActivity.java" <<'JAVA'
+          package lab.uos.mobile;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import java.io.*;
+
+          public final class ProbeActivity extends Activity {
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  new Thread(new Runnable() { public void run() { probe(); } }).start();
+              }
+
+              private void probe() {
+                  File pending = new File(getFilesDir(), "pending");
+                  File trace = new File(getFilesDir(), "sessions.txt");
+                  try (PrintStream report = new PrintStream(pending, "UTF-8")) {
+                      PrintStream saved = System.out;
+                      try {
+                          System.setOut(report);
+                          try (InputStream in = getAssets().open("sessions.txt");
+                               OutputStream out = new FileOutputStream(trace)) {
+                              byte[] block = new byte[8192];
+                              int n;
+                              while ((n = in.read(block)) != -1) out.write(block, 0, n);
+                          }
+                          if (android.os.Process.myUid() < 10000) throw new IllegalStateException();
+                          MobileProbe.main(new String[] {trace.getPath()});
+                      } catch (Throwable failure) {
+                          report.println("ERROR " + failure.getClass().getName());
+                      } finally {
+                          System.setOut(saved);
+                      }
+                  } catch (IOException unavailable) {
+                      return; // The runner has a bounded wait for a complete report.
+                  }
+                  pending.renameTo(new File(getFilesDir(), "result.txt"));
+              }
+          }
+          JAVA
+          javac --release 8 -classpath "$platform" -d "$work/classes" "$work"/{MobileProbe,ProbeActivity}.java
+          "$build/d8" --min-api 35 --lib "$platform" --output "$work" "$work"/classes/lab/uos/mobile/*.class
+          "$build/aapt2" link -I "$platform" --manifest "$work/AndroidManifest.xml" \
+              -A "$work/assets" -o "$work/unsigned.apk"
+          (cd "$work" && zip -q -0 unsigned.apk classes.dex)
+          "$build/zipalign" 4 "$work/unsigned.apk" "$work/aligned.apk"
+          LAB_PASS=$(head -c 24 /dev/urandom | base64)
+          export LAB_PASS
+          keytool -genkeypair -alias lab -keyalg RSA -keysize 2048 -validity 1 -dname 'CN=Local test' \
+              -keystore "$work/test.p12" -storetype PKCS12 -storepass:env LAB_PASS >/dev/null 2>&1
+          "$build/apksigner" sign --ks "$work/test.p12" --ks-pass env:LAB_PASS \
+              --out "$work/probe.apk" "$work/aligned.apk"
+          unset LAB_PASS
+          rm -f "$work/test.p12"
+          "$build/apksigner" verify "$work/probe.apk"
+          echo "Lab APK verified"
+          # Neither the emulator nor adb has an uplink. Only these child processes get KVM access.
+          sudo ip netns add "$ns"
+          sudo ip -n "$ns" link set lo up
+          sudo ip netns exec "$ns" setpriv --reuid="$(id -u)" --regid="$(id -g)" --groups="$kvm" \
+              --no-new-privs env -i HOME="$work" ANDROID_HOME="$sdk" ANDROID_AVD_HOME="$ANDROID_AVD_HOME" \
+              PATH="$sdk/platform-tools:/usr/sbin:/usr/bin:/bin" timeout -k 10 360 bash -seuo pipefail <<'ANDROID'
+          [[ -r /dev/kvm && -w /dev/kvm && $(ip -o link | wc -l) -eq 1 ]]
+          adb start-server </dev/null
+          "$ANDROID_HOME/emulator/emulator" -avd lab -port 5554 -no-window -no-audio -no-boot-anim \
+              -no-snapshot -no-metrics -gpu swiftshader_indirect -accel on -cores 2 -memory 2048 \
+              >"$HOME/emulator.log" 2>&1 </dev/null &
+          emu=$!
+          device() { adb -s emulator-5554 "$@" </dev/null; }
+          trap 'if (( $? )); then grep -Ei "boot completed|fatal|failure" "$HOME/emulator.log" | tail -8 || true; fi; device emu kill >/dev/null 2>&1 || true' EXIT
+          timeout 120 adb -s emulator-5554 wait-for-device </dev/null
+          until [[ $(device shell getprop sys.boot_completed | tr -d '\r') == 1 ]]; do
+              kill -0 "$emu"
+              sleep 2
+          done
+          api=$(device shell getprop ro.build.version.sdk | tr -d '\r')
+          abi=$(device shell getprop ro.product.cpu.abi | tr -d '\r')
+          echo "Android API=$api ABI=$abi"
+          [[ $api == 35 && $abi == x86_64 ]]
+          # Wait for package and credential-protected app data on this fresh offline emulator.
+          for ready in {1..30}; do
+              if device shell cmd user is-user-unlocked 0 2>/dev/null | tr -d '\r' | grep -qx true; then break; fi
+              sleep 1
+          done
+          device install --no-incremental -t "$HOME/probe.apk"
+          uid=$(device shell run-as lab.uos.mobile id -u | tr -d '\r')
+          [[ $uid =~ ^[0-9]+$ && $uid -ge 10000 && $uid -lt 20000 ]]
+          echo "Android lab test app UID=$uid"
+          device shell am start -W -n lab.uos.mobile/.ProbeActivity
+          for attempt in {1..90}; do
+              # adb can exit before the app has atomically published its private report.
+              # A successful shell call alone says nothing about the report contents.
+              if device shell run-as lab.uos.mobile cat files/result.txt 2>/dev/null \
+                  | tr -d '\r' >"$HOME/android-result.txt"; then
+                  if grep -qx 'MOBILE PASS sessions=20' "$HOME/android-result.txt"; then break; fi
+                  if grep -E '^ERROR ' "$HOME/android-result.txt" >&2; then exit 1; fi
+              fi
+              sleep 1
+          done
+          grep -qx 'MOBILE PASS sessions=20' "$HOME/android-result.txt" || { echo 'Android report incomplete' >&2; exit 1; }
+          ANDROID
+          grep '^MOBILE ' java-result.txt >"$work/reference"
+          grep '^MOBILE ' "$work/android-result.txt" >"$work/actual"
+          grep -q '^MOBILE PASS sessions=' "$work/actual"
+          diff -u "$work/reference" "$work/actual"
+          cat "$work/actual"
+          {
+            echo '### Android API 35, test app socket replay'
+            echo 'Only isolated loopback traffic with the observed ports and response payloads. No official UniFi client or account was used.'
+            echo '~~~'
+            cat "$work/actual"
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+
