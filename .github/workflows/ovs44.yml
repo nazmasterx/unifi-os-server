@@ -1,0 +1,965 @@
+name: Verify shared discovery over Open vSwitch and an active-backup bond on 4.4.302+
+on:
+  push:
+    branches: [ci/verify-bridge-248]
+    paths: [.github/workflows/ovs44.yml]
+permissions:
+  actions: read
+jobs:
+  vm:
+    name: Gemini Lake, cgroup v1, dual OVS bridges and link failover
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    env:
+      FLAVOUR: geminilake
+      CPU: x86_64
+      ARCH: amd64
+      REVISION: af1359a9c3e97bdf67a2237703daa3b4a98e1e1b
+    steps:
+      # Build an independent OVS kernel using the lab source and cgroup checks.
+      - name: Prepare the disposable runner
+        run: |
+          set -euo pipefail
+          nproc
+          df -h .
+          ls -l /dev/kvm || true
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 gcc-11 bc flex bison libelf-dev libssl-dev libncurses-dev xz-utils
+          mkdir -p out
+      - name: Retrieve the matching lab kernel
+        id: kernel
+        uses: actions/cache/restore@v4
+        with:
+          path: out
+          key: kernel44-geminilake-ovs-01
+      - name: Restore the checksum-pinned vendor archive
+        if: steps.kernel.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        id: sources
+        with:
+          path: source.txz
+          key: gpl-90080-geminilake-b95d1e340b6f135f
+      - name: Fetch the Gemini Lake archive for the VM
+        if: steps.kernel.outputs.cache-hit != 'true' && steps.sources.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl --proto '=https' -fSL --retry 2 --connect-timeout 20 --max-time 500 -o source.txz 'https://global.synologydownload.com/download/ToolChain/Synology%20NAS%20GPL%20Source/7.4-90080/geminilake/linux-4.4.x.txz'
+          echo "b95d1e340b6f135fbbde7044cc93b84b1cd6e55b648954d1c3007cfd97a5cddc  source.txz" | sha256sum -c -
+      - name: Cache the verified source for hardware configuration retries
+        if: steps.kernel.outputs.cache-hit != 'true' && steps.sources.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: source.txz
+          key: gpl-90080-geminilake-b95d1e340b6f135f
+      - name: Build the virtual hardware kernel from the pinned source
+        if: steps.kernel.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          if [[ "$FLAVOUR" == geminilake ]]; then
+            url=https://global.synologydownload.com/download/ToolChain/Synology%20NAS%20GPL%20Source/7.4-90080/geminilake/linux-4.4.x.txz
+            sha=b95d1e340b6f135fbbde7044cc93b84b1cd6e55b648954d1c3007cfd97a5cddc
+          else
+            url=https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.4.302.tar.xz
+            sha=35017bb40b604e0b577fc2b87e727632b46608a2ba3a4f5858b9177f58f376b3
+          fi
+          if [[ ! -s source.txz ]]; then
+          for attempt in 1 2 3; do
+            if curl --fail --location --proto '=https' --silent --show-error --connect-timeout 15 --max-time 420 --speed-time 60 --speed-limit 1024 -C - -o source.txz --write-out 'Transferred %{size_download} bytes from HTTP %{http_code} in %{time_total}s\n' "$url"; then break; fi
+            sleep 3
+          done
+          fi
+          echo "$sha  source.txz" | sha256sum -c -
+          echo "$url $sha" > out/source.txt
+          mkdir src
+          tar -xJf source.txz --no-same-owner -C src
+          kernel=$(find src -maxdepth 4 -path '*/init/Kconfig' -print -quit)
+          test -n "$kernel"
+          export out=$PWD/out
+          cd "${kernel%/init/Kconfig}"
+          head -10 Makefile
+          if [[ "$FLAVOUR" == geminilake ]]; then
+            ls synoconfigs/ | head -55
+            cp synoconfigs/geminilake "$out/geminilake.config"
+            grep -E '(CGROUP|CFS_BANDWIDTH|BLK_DEV_THROTTLING|MEMCG|NAMESPACES|OVERLAY_FS|VIRTIO|VETH|SYNO_GEMINILAKE|LOCALVERSION)' "$out/geminilake.config" || true
+          fi
+          cat > lab-kernel.sh <<'KERNEL'
+          #!/usr/bin/env bash
+          # Run at the root of a freshly extracted, verified Linux 4.4.302 tarball.
+          # This is a QEMU compatibility kernel. Do not label it as a DSM build.
+          set -euo pipefail
+          export LC_ALL=C
+          compiler=${CC:-gcc-11}
+          build=(make -s ARCH=x86_64 CC="$compiler" HOSTCC="${HOSTCC:-$compiler}" LOCALVERSION=)
+          case "$("${build[@]}" kernelversion)" in 4.4.302|4.4.302+) ;; *) exit 1;; esac
+          if [[ "$FLAVOUR" == geminilake ]]; then
+              # Keep the vendor version convention and use the controller settings from DSM.
+              sed -i -E 's/^EXTRAVERSION[[:space:]]*=.*/EXTRAVERSION = +/' Makefile
+              if [[ -e .config ]]; then mv .config .config.shipped; fi
+          fi
+          seed=$(mktemp)
+          trap 'rm -f "$seed"' EXIT
+          on()  { printf 'CONFIG_%s=y\n' "$@" >> "$seed"; }
+          off() { printf '# CONFIG_%s is not set\n' "$@" >> "$seed"; }
+
+          # Start from architecture defaults, without a distribution's device drivers.
+          # Everything needed to mount the disk and start systemd is built in.
+          off LOCALVERSION_AUTO MODULES BLK_DEV_INITRD DEBUG_INFO DEBUG_KERNEL
+          on 64BIT SMP GENERIC_CPU HYPERVISOR_GUEST PARAVIRT KVM_GUEST ACPI
+          on HIGH_RES_TIMERS NO_HZ_IDLE PCI PCI_MSI RTC_CLASS RTC_DRV_CMOS
+          on BLK_DEV VIRTIO_PCI VIRTIO_PCI_LEGACY VIRTIO_BLK HW_RANDOM HW_RANDOM_VIRTIO
+          on TTY SERIAL_8250 SERIAL_8250_CONSOLE UNIX98_PTYS DEVPTS_MULTIPLE_INSTANCES
+          on IKCONFIG IKCONFIG_PROC PRINTK_TIME
+          off SCSI ATA MD USB_SUPPORT SOUND DRM HID INPUT_MOUSE INPUT_KEYBOARD
+          off WIRELESS WLAN ETHERNET VIRTIO_NET DUMMY NET_IPIP NET_IPGRE IPV6_SIT IPV6_TUNNEL IPV6_GRE
+
+          # systemd, containerd, runc and the container's own systemd instance.
+          on SYSVIPC POSIX_MQUEUE FHANDLE AUDIT BPF_SYSCALL SECCOMP KEYS SECURITY SECURITYFS
+          on NAMESPACES UTS_NS IPC_NS USER_NS PID_NS NET_NS
+          on DEVTMPFS DEVTMPFS_MOUNT TMPFS TMPFS_POSIX_ACL TMPFS_XATTR
+          on EXT4_FS EXT4_FS_POSIX_ACL EXT4_FS_SECURITY OVERLAY_FS
+          on AUTOFS4_FS FANOTIFY INOTIFY_USER
+          on CGROUPS CGROUP_DEVICE CGROUP_FREEZER CGROUP_CPUACCT CPUSETS
+          on CGROUP_SCHED FAIR_GROUP_SCHED MEMCG SWAP MEMCG_SWAP BLK_CGROUP
+          on CGROUP_NET_PRIO CGROUP_NET_CLASSID
+          # Match the limits reported unsupported by Docker on the target NAS.
+          off CFS_BANDWIDTH MEMCG_KMEM CGROUP_PIDS BLK_DEV_THROTTLING
+
+          # The only LAN consists of isolated namespaces joined with veth pairs.
+          on NET NETDEVICES NET_CORE VETH BRIDGE PACKET UNIX
+          off BRIDGE_IGMP_SNOOPING
+          on OPENVSWITCH BONDING VLAN_8021Q MPLS NET_MPLS_GSO
+          on INET INET_DIAG INET_TCP_DIAG INET_UDP_DIAG IP_MULTICAST IPV6
+          on IP_ADVANCED_ROUTER IP_MULTIPLE_TABLES SYN_COOKIES
+          on NETFILTER NETFILTER_ADVANCED BRIDGE_NETFILTER NETFILTER_XTABLES
+          on NF_CONNTRACK NF_CONNTRACK_PROCFS NF_CONNTRACK_EVENTS NF_CONNTRACK_MARK
+          on NF_CONNTRACK_ZONES NF_CONNTRACK_IPV4 NF_CONNTRACK_IPV6 NF_CT_NETLINK
+          on IP_NF_IPTABLES IP_NF_FILTER IP_NF_TARGET_REJECT IP_NF_MANGLE IP_NF_RAW
+          on IP_NF_NAT IP_NF_TARGET_MASQUERADE IP_NF_TARGET_REDIRECT
+          on IP6_NF_IPTABLES IP6_NF_FILTER IP6_NF_TARGET_REJECT IP6_NF_MANGLE IP6_NF_RAW
+          on IP6_NF_NAT IP6_NF_TARGET_MASQUERADE
+          on IP_SET IP_SET_HASH_IP IP_SET_HASH_NET IP_SET_HASH_NETPORT IP_SET_HASH_IPPORT
+          on NETFILTER_XT_SET NETFILTER_XT_NAT NETFILTER_XT_MARK NETFILTER_XT_CONNMARK
+          on NETFILTER_XT_MATCH_{ADDRTYPE,COMMENT,CONNTRACK,CONNMARK,MARK,MULTIPORT,PHYSDEV,STATE}
+          on NETFILTER_XT_TARGET_{CT,CHECKSUM,TCPMSS}
+
+          on NF_NAT NF_NAT_IPV4 NF_NAT_IPV6 NF_NAT_MASQUERADE_IPV4 NF_NAT_MASQUERADE_IPV6
+          on NETFILTER_NETLINK NETFILTER_XT_TARGET_MASQUERADE
+          on EXPERT MULTIUSER PROC_FS SYSFS FILE_LOCKING POSIX_TIMERS EPOLL SIGNALFD TIMERFD EVENTFD
+          on BINFMT_ELF BINFMT_SCRIPT PRINTK KALLSYMS FUTEX ADVISE_SYSCALLS AIO SHMEM
+          on CGROUP_PERF NET_SCHED UNIX_DIAG HOTPLUG_CPU SMP
+          off IPIP IPV6_TUNNEL LOCALVERSION_AUTO
+          if [[ "$FLAVOUR" == geminilake ]]; then
+              # The hardware profile needs proprietary objects that aren't in
+              # the published tree. Use the GPL sources with a VM device set.
+              # Preserve the real controller selections, including disabled limits.
+              grep -iE 'hydrogen|syno.*(kmod|vendor)' crypto/Makefile crypto/hydrogen/Makefile synoconfigs/geminilake || true
+              grep -E 'CONFIG_(SYNO.*(CGROUP|CONNTRACK|IPTABLE|MEMCG|DOCKER)|CGROUP|CFS_|MEMCG|BLK_CGROUP|BLK_DEV_THROTTLING)' synoconfigs/geminilake > "$out/controllers.txt"
+              cat "$out/controllers.txt"
+              sed -i -E '/CONFIG_(CGROUP|CFS_|MEMCG|BLK_CGROUP|BLK_DEV_THROTTLING)/d' "$seed"
+              cat "$out/controllers.txt" >> "$seed"
+              # The vendor syscall table references DSM filesystem services absent
+              # from a VM without the corresponding hardware options. Use the kernel's
+              # normal ENOSYS fallback for exactly those 18 optional syscall symbols.
+              # No replacement implementation and no change to networking or memory code.
+              cat >> kernel/sys_ni.c <<'OPTIONAL'
+
+              cond_syscall(sys_syno_utime);
+              cond_syscall(sys_syno_archive_bit);
+              cond_syscall(sys_syno_recv_file);
+              cond_syscall(sys_syno_caseless_stat);
+              cond_syscall(sys_syno_caseless_lstat);
+              cond_syscall(sys_syno_ecrypt_name);
+              cond_syscall(sys_syno_decrypt_name);
+              cond_syscall(sys_syno_acl_check_perm);
+              cond_syscall(sys_syno_acl_is_support);
+              cond_syscall(sys_syno_acl_get_perm);
+              cond_syscall(sys_syno_flush_aggregate);
+              cond_syscall(sys_syno_stat);
+              cond_syscall(sys_syno_fstat);
+              cond_syscall(sys_syno_lstat);
+              cond_syscall(sys_syno_notify_init);
+              cond_syscall(sys_syno_notify_add_watch);
+              cond_syscall(sys_syno_notify_remove_watch);
+              cond_syscall(sys_syno_archive_overwrite);
+          OPTIONAL
+              # Match the Intel-only CPU set in the actual Gemini Lake config.
+              grep -E 'CONFIG_(PROCESSOR_SELECT|CPU_SUP_|X86_MCE(=|_INTEL|_AMD))' synoconfigs/geminilake >> "$seed"
+              # Run the two published vendor code paths on virtual hardware.
+              # Their Kconfig entries are nested under the physical NAS menu,
+              # which also pulls in drivers unavailable in the source archive.
+              # Add defaults for this VM only. Use the original NAT and cgroup implementations.
+              for sym in SYNO_NF_NAT_WORKAROUND SYNO_CGROUP_SKIP_MEMCG; do
+                  grep -Fx "CONFIG_$sym=y" synoconfigs/geminilake
+                  printf '\nconfig %s\n\tdef_bool y\n' "$sym" >> Kconfig
+              done
+              grep -nEr -A10 -B2 --include='*.c' --include='*.h' 'CONFIG_SYNO_(NF_NAT_WORKAROUND|CGROUP_SKIP_MEMCG)' net kernel include mm | head -130 || true
+              # Boot from a block device. No DSM ramdisk is used.
+              KCONFIG_ALLCONFIG="$seed" "${build[@]}" alldefconfig
+              grep -Fx CONFIG_SYNO_NF_NAT_WORKAROUND=y .config
+              grep -Fx CONFIG_SYNO_CGROUP_SKIP_MEMCG=y .config
+              grep -E 'CONFIG_(SYNO.*(CGROUP|CONNTRACK|IPTABLE|MEMCG|DOCKER)|CGROUP|CFS_|MEMCG|BLK_CGROUP|BLK_DEV_THROTTLING)' .config > "$out/resolved.txt"
+              for file in controllers resolved; do
+                 grep -v 'SYNO_DOCKERX64' "$out/$file.txt" | sort > "$out/$file.sorted"
+              done
+              diff -u "$out/controllers.sorted" "$out/resolved.sorted"
+              echo 'All selected cgroup options match the Gemini Lake profile.' 
+          else
+              KCONFIG_ALLCONFIG="$seed" "${build[@]}" alldefconfig
+          fi
+          grep -E '^CONFIG_(VIRTIO|CGROUP|MEMCG|NF_NAT|NETFILTER_XT_NAT|SYNO_GEMINILAKE|LOCALVERSION)' .config || true
+          # Check the resolved dependencies. Kconfig can silently omit requested flags.
+          for opt in X86_64 PCI VIRTIO_PCI VIRTIO_BLK SERIAL_8250_CONSOLE DEVTMPFS_MOUNT \
+              EXT4_FS OVERLAY_FS TMPFS_XATTR DEVPTS_MULTIPLE_INSTANCES IKCONFIG_PROC \
+              CGROUPS CGROUP_DEVICE CGROUP_SCHED CGROUP_CPUACCT CPUSETS MEMCG BLK_CGROUP \
+              NAMESPACES USER_NS PID_NS NET_NS IPC_NS UTS_NS SECCOMP_FILTER \
+              VETH BRIDGE BRIDGE_NETFILTER IP_NF_FILTER IP_NF_NAT IP_NF_TARGET_MASQUERADE \
+              NF_CONNTRACK_PROCFS NF_CT_NETLINK NETFILTER_XT_NAT NETFILTER_XT_MATCH_ADDRTYPE \
+              NETFILTER_XT_MATCH_CONNTRACK NETFILTER_XT_MATCH_PHYSDEV NETFILTER_XT_SET; do
+              grep -qx "CONFIG_$opt=y" .config || echo "Review CONFIG_$opt"
+          done
+          if [[ "$FLAVOUR" == upstream ]] && grep -E '^CONFIG_(CFS_BANDWIDTH|MEMCG_KMEM|CGROUP_PIDS|BLK_DEV_THROTTLING|IPV6_SIT)=y' .config; then
+              echo 'Unexpected controller or tunnel in the resolved kernel configuration.' >&2
+              exit 1
+          fi
+
+          "$compiler" --version | sed -n '1p'
+          if ! "${build[@]}" -k -j"${JOBS:-$(nproc)}" KCFLAGS="-fno-pie -Wno-error" bzImage >build.log 2>&1; then
+              grep -iE 'error[: ]|fatal|undefined reference|no rule|cannot find|not found' build.log | head -55 || true
+              tail -40 build.log
+              exit 1
+          fi
+          cat include/config/kernel.release
+          sha256sum .config arch/x86/boot/bzImage
+          KERNEL
+          bash lab-kernel.sh || { if [[ -f .config ]]; then cp .config "$out/guest.config"; fi; exit 1; }
+          grep -Fx CONFIG_OPENVSWITCH=y .config
+          grep -Fx CONFIG_BONDING=y .config
+          cp arch/x86/boot/bzImage "$out/"
+          cp .config "$out/guest.config"
+          (cd "$out" && sha256sum bzImage guest.config > SHA256SUMS)
+      - name: Reuse the pinned kernel for guest-only retries
+        if: steps.kernel.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: out
+          key: kernel44-geminilake-ovs-01
+      - name: Verify the exact AMD64 archive from run 51591059385
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          curl -fsSL --proto '=https' --retry 3 --max-time 240 -o release.zip \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/17771305047/zip"
+          echo 'd47c1aee6ec445b3733078cbcd1c58bb81b3970a60d9302cae1ca53eba6b9f1d  release.zip' | sha256sum -c -
+          unzip -q release.zip -d archive
+          cd archive
+          echo 'd219cc8218cf5ed052e5a04b11c288daa0665bb6c33164b22a10f0cc33c9ab2a  unifi-os-server-amd64.tar.gz' | sha256sum -c -
+          test "$(tail -1 BUILD.txt)" = "unifi-os-server:6.0.24-discovery-af1359a9"
+          test "$(head -1 BUILD.txt)" = "$REVISION"
+          cat BUILD.txt
+      - name: Verify the pinned Compose template, Docker 24.0.2 and Compose 2.20.1
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          git init -q candidate
+          git -C candidate fetch -q --no-tags --depth=1 https://github.com/nazmasterx/unifi-os-server.git "$REVISION"
+          git -C candidate checkout -q --detach FETCH_HEAD
+          test "$(git -C candidate rev-parse HEAD)" = "$REVISION"
+          grep -F 'APP_VERSION="6.0.24"' candidate/Dockerfile
+          # 24.0.2 predates the .sha256 sidecars. Compare each executable with
+          # the Docker Official Image, which is only unpacked and never run.
+          lab="$RUNNER_TEMP/udp24"
+          mkdir -p "$lab/config/cli-plugins" "$lab/check"
+          docker pull docker:24.0.2-dind
+          ref=$(docker create docker:24.0.2-dind)
+          trap 'docker rm -v "$ref" >/dev/null' EXIT
+
+          (
+            cd "$lab"
+            curl --proto '=https' -fsS --retry 3 --max-time 180 -o docker.tgz \
+              "https://download.docker.com/linux/static/stable/$CPU/docker-24.0.2.tgz"
+            sha256sum docker.tgz
+            tar --no-same-owner -xzf docker.tgz
+            for binary in docker/*; do
+              test -f "$binary" && test ! -L "$binary"
+              docker cp "$ref:/usr/local/bin/${binary##*/}" check/
+            done
+            (cd check && sha256sum *) > reference.sha256
+            (cd docker && sha256sum --check ../reference.sha256)
+            docker/dockerd --version
+            docker/docker --version
+          )
+          (
+            cd "$lab/config/cli-plugins"
+            url=https://github.com/docker/compose/releases/download/v2.20.1
+            file="docker-compose-linux-$CPU"
+            for asset in "$file" "$file.sha256"; do
+              curl -fsSL --proto '=https' --retry 3 -o "$asset" "$url/$asset"
+            done
+            echo "$(awk 'NR==1 {print $1}' "$file.sha256")  $file" | sha256sum -c -
+            mv "$file" docker-compose
+            chmod +x docker-compose
+          )
+          export DOCKER_CONFIG="$lab/config"
+          "$lab/docker/docker" compose version
+          "$lab/docker/docker" compose -f candidate/docker-compose.yaml config --format json > template.json
+      - name: Assemble an offline Debian disk and load the exact binaries
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/udp24"
+          sudo install -d -o root -g root -m 0755 rootfs
+          guest=$PWD/rootfs
+          # Use userspace that still supports the legacy cgroup hierarchy.
+          sudo apt-get install -y -qq --no-install-recommends debootstrap debian-archive-keyring
+          sudo debootstrap --arch=amd64 --variant=minbase --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
+            --include=perl,systemd-sysv,dbus,iproute2,iptables,kmod,python3,curl,procps,util-linux,conntrack,tcpdump,e2fsprogs,ca-certificates,diffutils,iputils-ping,openvswitch-switch \
+            bullseye "$guest" https://deb.debian.org/debian >bootstrap.log 2>&1 || { tail -35 bootstrap.log; sudo tail -20 "$guest/debootstrap/debootstrap.log" || true; exit 1; }
+          tail -n 3 bootstrap.log
+          sudo chroot "$guest" update-alternatives --set iptables /usr/sbin/iptables-legacy
+          sudo chroot "$guest" update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy
+          sudo chroot "$guest" systemctl --version
+          sudo rm -f "$guest/etc/resolv.conf"
+          printf 'nameserver 127.0.0.1\n' | sudo tee "$guest/etc/resolv.conf"
+          # Start the two switch daemons explicitly in the isolated server namespace.
+          for unit in openvswitch-switch ovsdb-server ovs-vswitchd; do
+            sudo ln -sf /dev/null "$guest/etc/systemd/system/$unit.service"
+          done
+          sudo install -d "$guest/lab" "$guest/usr/local/lib/docker/cli-plugins" "$guest/etc/systemd/system/multi-user.target.wants"
+          sudo install -m 755 "$lab"/docker/* "$guest/usr/local/bin/"
+          sudo install -m 755 "$lab/config/cli-plugins/docker-compose" "$guest/usr/local/lib/docker/cli-plugins/"
+          sudo install -m 644 candidate/docker-compose.yaml "$guest/lab/compose.yml"
+          sudo rm -f "$guest"/{.dockerenv,run/.containerenv,etc/machine-id,var/lib/dbus/machine-id}
+          sudo touch "$guest/etc/machine-id"
+          echo 'uos-lab' | sudo tee "$guest/etc/hostname"
+          printf '127.0.0.1 localhost uos-lab\n::1 localhost\n' | sudo tee "$guest/etc/hosts"
+          sudo ln -sf /dev/null "$guest/etc/systemd/system/serial-getty@ttyS0.service"
+          sudo ln -sf /dev/null "$guest/etc/systemd/system/getty@tty1.service"
+          cat > guest-tests.sh <<'LAB'
+          #!/bin/bash
+          # Only for the disposable QEMU guest. Everything here runs without a NIC.
+          set -Eeuo pipefail
+          unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+          export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+          export LC_ALL=C
+          phase=preflight
+          trap 'echo "Guest test stopped in $phase, line $LINENO, exit $?" >&2' ERR
+          test "$EUID" = 0
+          test "$(uname -m)" = x86_64
+          case "$(uname -r)" in 4.4.302|4.4.302+|4.4.302-*) ;; *) echo "Unexpected kernel $(uname -r)" >&2; exit 1 ;; esac
+          test -z "$(ip route show default)"
+          test -z "$(ip -6 route show default 2>/dev/null || true)"
+          # Linux may pre-create dormant tunnel devices even with QEMU -nic none.
+          ip -o link show
+          test -z "$(ls /sys/class/net | grep -Ev '^(lo|bond0|sit0|tunl0|ip6tnl0|gre0|gretap0|ip6gre0|ip6gretap0|erspan0|ip6erspan0)$' || true)"
+          test ! -S /var/run/docker.sock
+          test ! -e /sys/fs/cgroup/cgroup.controllers
+          grep -q ' cgroup ' /proc/mounts
+          if grep -q ' cgroup2 ' /proc/mounts; then
+            echo "Unexpected hybrid cgroup mount" >&2
+            exit 1
+          fi
+          uname -a
+          cat /proc/cgroups
+          cat /proc/1/cgroup
+          grep ' cgroup ' /proc/mounts
+          iptables --version
+          iptables --version | grep -F "(legacy)"
+          test -s /lab/compose.yml
+          test -s /lab/images.tar
+          ARCH=amd64
+          lab=$(mktemp -d /run/uos-test.XXXXXX)
+          cd "$lab"
+          GITHUB_STEP_SUMMARY="$lab/summary.txt"
+          docker compose version
+          docker compose -f /lab/compose.yml config --format json > template.json
+          cat > client.py <<'PY'
+          """Run inside one isolated test LAN client namespace. Only the MAC goes to stdout."""
+          import argparse
+          import ipaddress
+          import socket
+          import struct
+          import sys
+
+          HOST = "192.0.2.203"
+          PROBES = (("01000000", "0100"), ("02080000", "0209"))
+          INVALID = (("010000", None), ("0208000000", None), ("02070000", None))
+
+
+          def validate(packet, header, port):
+              if packet[:2] != bytes.fromhex(header) or int.from_bytes(packet[2:4], "big") != len(packet) - 4:
+                  raise ValueError("incorrect response opcode or payload length")
+              fields, pos = {}, 4
+              while pos < len(packet):
+                  tag, size = struct.unpack_from("!BH", packet, pos)
+                  pos += 3
+                  if pos + size > len(packet):
+                      raise ValueError(f"truncated TLV {tag}")
+                  fields.setdefault(tag, []).append(packet[pos:pos + size])
+                  pos += size
+              if b"UOSSERVER" not in fields.get(12, []) + fields.get(21, []):
+                  raise ValueError("missing UOSSERVER model")
+              mac, = fields.get(1, [])
+              if len(mac) != 6:
+                  raise ValueError("invalid MAC")
+              for tag in (2, 47):
+                  if fields.get(tag) != [mac + socket.inet_aton(HOST)]:
+                      raise ValueError(f"incorrect MAC or advertised address in TLV {tag}")
+              if fields.get(15) != [struct.pack("!HH", 1, port)]:
+                  raise ValueError(f"expected HTTPS port {port}")
+              return mac
+
+
+          PY
+          cat > mobile-client.py <<'PY'
+          """Exercise one real socket per session on the offline VM switch."""
+          import hashlib, http.client, socket, ssl, sys, time
+          from pathlib import Path
+          from client import HOST, PROBES, validate
+
+          address = '192.0.2.' + sys.argv[1]
+          name = sys.argv[2]
+          assert address in ('192.0.2.151', '192.0.2.152')
+          assert not {x for _,x in socket.if_nameindex()} - {
+              "lo","lan0","sit0","tunl0","ip6tnl0","gre0","gretap0","ip6gre0","ip6gretap0","erspan0","ip6erspan0"}
+          pin = Path("leaf")
+          identity = Path("console")
+
+
+          def check_https(initial=False):
+              # In this sealed guest the first TLS leaf is sampled independently
+              # before discovery opens. Require that exact leaf before sending HTTP.
+              ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+              ctx.check_hostname = False
+              ctx.verify_mode = ssl.CERT_NONE
+              c = http.client.HTTPSConnection(HOST, 11443, timeout=6, context=ctx)
+              try:
+                  c.connect()
+                  leaf = hashlib.sha256(c.sock.getpeercert(binary_form=True)).digest()
+                  if initial:
+                      assert not pin.exists()
+                      pin.write_bytes(leaf)
+                  assert leaf == pin.read_bytes(), 'console TLS leaf changed'
+                  c.request("GET", "/", headers={"Connection":"close"})
+                  status = c.getresponse().status
+                  assert status in (200,301,302,303,307,308), status
+                  return status
+              finally:
+                  c.close()
+
+
+          if name == 'dualHTTPS':
+              status = check_https()
+              print("DUAL pinned HTTPS", address, status, flush=True)
+              assert status == 200
+              sys.exit(0)
+          if name == 'pin':
+              print('Pinned lab HTTPS endpoint before probing, status', check_https(True))
+              sys.exit(0)
+          port = int(sys.argv[3])
+          with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+              sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+              sock.bind((address,port))
+              for leg in sys.argv[4:]:
+                  mode, expectation = leg.split("/")
+                  assert mode in ("direct","broadcast") and expectation in ("published","translated","quiet")
+                  dest = HOST if mode == "direct" else "255.255.255.255"
+                  ports = []
+                  for q,header in PROBES:
+                      sock.settimeout(1.5 if expectation != "quiet" else 1.05)
+                      sock.sendto(bytes.fromhex(q), (dest,10001))
+                      try:
+                          data, peer = sock.recvfrom(65535)
+                      except socket.timeout:
+                          if expectation != "quiet":
+                              print("MISSING",name,leg,q,flush=True)
+                          ports.append(0)
+                          print("MOBILE_DATA",name+"-p"+str(port),q,0,"-")
+                          continue
+                      assert expectation != "quiet" and peer[0] == HOST, (name,leg,q,peer)
+                      assert peer[1] >= 1024 and (peer[1] == 10001) == (expectation == "published"), (name,leg,q,peer)
+                      mac = validate(data,header,11443)
+                      if not identity.exists():
+                          identity.write_bytes(mac)
+                      assert identity.read_bytes() == mac
+                      ports.append(peer[1])
+                      print("MOBILE_DATA",name+"-p"+str(port),q,peer[1],data.hex())
+                  sock.settimeout(.15)
+                  try:
+                      extra, peer = sock.recvfrom(65535)
+                  except socket.timeout:
+                      pass
+                  else:
+                      raise AssertionError((name,"unexpected extra packet",peer))
+                  https = check_https() if any(ports) else '-'
+                  print("PATH",name,address,port,leg,ports,"pinned HTTPS",https,flush=True)
+                  time.sleep(.65)
+          PY
+          cat > configure.py <<'PY'
+          import json, os, pathlib, sys
+          phase = sys.argv[1]
+          s = json.loads(pathlib.Path("template.json").read_text())["services"]["unifi-os-server"]
+          assert s["container_name"] == "unifi-os-server" and s["image"] == "ghcr.io/lemker/unifi-os-server:latest"
+          s["image"] = "lab/candidate:local"
+          s.pop("pids_limit", None)
+          s.pop("networks", None)
+          s["restart"] = "unless-stopped"
+          if phase in ("strict","control"):
+              s["extra_hosts"] = {"host.docker.internal":"127.0.0.1", "host.containers.internal":"host-gateway"}
+          else:
+              assert "host-gateway" in str(s["extra_hosts"])
+          s["healthcheck"]["start_period"] = "180s"
+          # Sample the same health command more often on the disposable VM.
+          s["healthcheck"]["interval"] = "10s"
+          s["stop_grace_period"] = "60s"
+          host = "192.0.2.203"
+          s["environment"].update(TZ="Europe/London", HARDWARE_PLATFORM="synology", UOS_SYSTEM_IP=host)
+          mounts = {"persistent":"/persistent", "var-log":"/var/log", "data":"/data",
+                    "srv":"/srv", "etc-rabbitmq-ssl":"/etc/rabbitmq/ssl"}
+          mounts.update({"var-lib-unifi":"/var/lib/unifi", "var-lib-mongodb":"/var/lib/mongodb"})
+          s["volumes"] = ["/sys/fs/cgroup:/sys/fs/cgroup:rw"] + [f"{k}:{v}" for k,v in mounts.items()]
+          s["ports"] = [f"{host}:11443:443/tcp", "8080:8080/tcp", "6789:6789/tcp",
+                        "3478:3478/udp", "5514:5514/udp", "10001:10002/udp"]
+          assert phase in ("factory","strict","control","shared","plain","reverted")
+          networks = "192.0.2.151/32" + (",172.16.0.0/12" if phase == "strict" else "")
+          # Test the documented minimum on plain, with no extra CIDR,
+          # management port override, cloud adapter or special host mapping.
+          env=s["environment"]
+          assert "UOS_DISCOVERY_LOOPBACK" not in env
+          if phase not in ("factory","reverted"):
+              env["UOS_MANAGEMENT_IP"]=host
+          if phase in ("shared", "control", "plain"):
+              env["UOS_DISCOVERY_PROXY_WINDOW"]="true"
+          if phase in ("strict","shared","control"):
+              env.update(UOS_DISCOVERY_CIDRS=networks, UOS_MANAGEMENT_PORT="11443")
+          if phase == "control":
+              # Exercise the existing service override fallback in this single disposable container.
+              override="/etc/systemd/system/uos-discovery-client.service.d"
+              s["entrypoint"]=["/bin/bash","-ec",
+                  f"mkdir -p {override} && echo '# Existing service override' > {override}/50-local.conf && exec /root/uos-entrypoint.sh"]
+          pathlib.Path("lab.json").write_text(json.dumps({"services":{"unifi-os-server":s}, "volumes":{k:{} for k in mounts}}))
+          PY
+          phase=setup
+          sock="unix://$lab/docker.sock"
+          d() { env DOCKER_HOST="$sock" docker "$@"; }
+          finish() {
+            local rc=$?
+            trap - EXIT ERR
+            set +e
+            if [[ $rc -ne 0 ]]; then
+              echo "Guest failure in $phase, status $rc"
+            if [[ -f /run/openvswitch/vswitch.log ]]; then tail -24 /run/openvswitch/vswitch.log; fi
+              if [[ -S "$lab/docker.sock" ]]; then
+                timeout 10 env DOCKER_HOST="$sock" docker ps -a
+                timeout 10 env DOCKER_HOST="$sock" docker logs --tail 60 unifi-os-server 2>&1 |
+                  grep -Eiv 'cookie|token|password|credential|UUID|BEGIN |PRIVATE KEY' | cut -c1-250
+              fi
+              if [[ -f "$lab/daemon.log" ]]; then tail -n 25 "$lab/daemon.log"; fi
+              df -h /
+              dmesg | tail -n 16
+            fi
+            if [[ -s "$lab/summary.txt" ]]; then cat "$lab/summary.txt"; fi
+            if [[ -n "${engine:-}" ]] && kill -0 "$engine" 2>/dev/null; then
+              kill -TERM "$engine"
+              wait "$engine"
+            fi
+            exit "$rc"
+          }
+          trap finish EXIT
+          # All test traffic stays on an internal switch with no physical uplink.
+          ip netns add uos-switch
+          ip -n uos-switch link add sw type bridge
+          ip -n uos-switch link set sw up
+          for end in 151 152; do
+            ns=uos-$end
+            last=$end
+            ip netns add "$ns"
+            # Move each end independently for old rtnetlink implementations.
+            ip link add "p-$end" type veth peer name "c-$end"
+            ip link set "p-$end" netns uos-switch
+            ip link set "c-$end" netns "$ns"
+            ip -n "$ns" link set "c-$end" name lan0
+            ip -n uos-switch link set "p-$end" master sw
+            ip -n uos-switch link set "p-$end" up
+            ip -n "$ns" addr add "192.0.2.$last/24" dev lan0
+            ip -n "$ns" link set lan0 up
+            ip -n "$ns" link set lo up
+            test -z "$(ip -n "$ns" route show default)"
+          done
+          # Virtual links only. The outer bridge is a stand-in for the LAN switch.
+          ip netns add uos-server
+          ip -n uos-server link set lo up
+          nas() { ip netns exec uos-server "$@"; }
+          for iface in eth0 eth1 eth2; do
+            ip link add "p-$iface" type veth peer name "$iface"
+            ip link set "p-$iface" netns uos-switch
+            ip link set "$iface" netns uos-server
+            ip -n uos-switch link set "p-$iface" master sw
+            ip -n uos-switch link set "p-$iface" mtu 9000 up
+            ip -n uos-server link set "$iface" mtu 9000
+          done
+          if ! ip -n uos-server link show bond0 >/dev/null 2>&1; then
+            ip -n uos-server link add bond0 type bond
+          fi
+          ip -n uos-server link set bond0 type bond mode active-backup miimon 100
+          ip -n uos-server link set bond0 mtu 9000
+          for iface in eth0 eth1; do
+            ip -n uos-server link set "$iface" master bond0
+          done
+          ip -n uos-server link set bond0 up
+          ip -n uos-server link set eth2 up
+          mkdir -p /run/openvswitch /var/log/openvswitch
+          ovsdb-tool create /run/openvswitch/lab.db /usr/share/openvswitch/vswitch.ovsschema
+          nas ovsdb-server /run/openvswitch/lab.db --remote=punix:/run/openvswitch/db.sock --pidfile --detach --no-chdir
+          vs() { nas ovs-vsctl --timeout=12 "$@"; }
+          vs --no-wait init
+          nas ovs-vswitchd unix:/run/openvswitch/db.sock --pidfile --detach --no-chdir --log-file=/run/openvswitch/vswitch.log
+          for phy in bond0 eth2; do
+            br="ovs_$phy"
+            vs add-br "$br" -- set Interface "$br" mtu_request=9000 -- add-port "$br" "$phy"
+            ip -n uos-server link set "$br" up
+            ip -n uos-server -o link show dev "$br" | grep 'mtu 9000'
+            test "$(vs get Interface "$phy" ofport)" -gt 0
+          done
+          ip -n uos-server addr add 192.0.2.203/24 dev ovs_bond0
+          ip -n uos-server addr add 192.0.2.204/24 dev ovs_eth2
+          vs show
+          nas ovs-appctl dpif/show
+          test -z "$(ip -n uos-server route show default)"
+          nas cat /proc/net/bonding/bond0
+          nas ip route get 192.0.2.151 | grep -E 'dev ovs_bond0 .*src 192.0.2.203'
+          active() { nas cat /sys/class/net/bond0/bonding/active_slave; }
+          old=$(active)
+          [[ "$old" == eth0 || "$old" == eth1 ]]
+          echo "OVS ready, bond active $old, MTU 9000"
+          printf '{}\n' > "$lab/daemon.json"
+          # Enter only the network namespace. ip netns exec remounts sysfs
+          # and hides the cgroup mount required by the Docker daemon.
+          nsenter --net=/run/netns/uos-server -- test -r /sys/fs/cgroup/devices/devices.list
+          proxy=$(readlink -f "$(command -v docker-proxy)")
+          nsenter --net=/run/netns/uos-server -- dockerd --userland-proxy=true --userland-proxy-path="$proxy" --config-file "$lab/daemon.json" \
+            --host "$sock" --exec-root /run/uos-lab --data-root /var/lib/docker --exec-opt native.cgroupdriver=cgroupfs \
+            --pidfile "$lab/docker.pid" --log-level warn > "$lab/daemon.log" 2>&1 &
+          engine=$!
+          client() { local id=$1; shift; ip netns exec "uos-$id" "$@"; }
+          compose() { d compose --ansi never -p unifi-os-server -f lab.json "$@" >compose.log 2>&1 || { tail -25 compose.log; return 1; }; }
+          for try in {1..45}; do
+            if d info >/dev/null 2>&1; then break; fi
+            if ! kill -0 "$engine" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if ! d info >/dev/null 2>&1; then
+            tail -n 12 "$lab/daemon.log"
+            exit 1
+          fi
+          test "$(d info --format '{{.DockerRootDir}}')" = /var/lib/docker
+          test -z "$(ip -n uos-server route show default)"
+          d version --format 'Engine {{.Server.Version}} {{.Server.GitCommit}} {{.Server.Arch}}'
+          test "$(d version --format '{{.Server.Version}}')" = 24.0.2
+          test "$(d compose version --short | sed 's/^v//')" = 2.20.1
+          d info --format 'Kernel {{.KernelVersion}} cgroups {{.CgroupVersion}}'
+          d info --format 'Driver {{.Driver}}, cgroup driver {{.CgroupDriver}}'
+          test "$(d info --format '{{.CgroupVersion}}')" = 1
+          test "$(d info --format '{{.CgroupDriver}}')" = cgroupfs
+          test "$(d info --format '{{.KernelVersion}}')" = "$(uname -r)"
+          test -z "$(d ps -aq)"
+          phase=load
+          d image load -q -i /lab/images.tar
+          server=unifi-os-server
+          d image tag unifi-os-server:6.0.24-discovery-af1359a9 lab/candidate:local
+          expected=$(d image inspect lab/candidate:local -f '{{.Id}}')
+          echo "Loaded AMD64 archive $expected"
+          test "$expected" = sha256:96fe7d8b6369175913e4356917aa6843701dc9f1ae0e5d14b6c41488da972c90
+          exec_lab() { d exec "$server" "$@"; }
+          probe() { local id=$1; shift; client "$id" python3 mobile-client.py "$id" "$@"; }
+          window() { exec_lab uos-discovery-proxy "$@"; }
+          check_core() {
+            local mode=$1
+            exec_lab test ! -e /run/systemd/system/uos-endpoint.service
+            exec_lab sh -ec '! ss -lnt | grep -q ":11012 "'
+            if [[ $mode == local ]]; then
+              exec_lab curl -fsS --noproxy '*' --max-time 4 -o /dev/null http://127.0.0.1:11002/interfaces
+              exec_lab awk '$2=="host.docker.internal" && $1!="127.0.0.1" {ok=1} END{exit !ok}' /etc/hosts
+            fi
+            d exec -i "$server" node24 - "$mode" <<'JS'
+          try {
+              const fs = require('node:fs');
+              const pid = require('node:child_process').execSync('systemctl show unifi-core -p MainPID --value').toString().trim();
+              const entry = fs.readFileSync('/proc/'+pid+'/environ','utf8').split('\0').find(v=>v.startsWith('NODE_CONFIG='));
+              const cfg = JSON.parse(entry.slice(12));
+              const actual = cfg.discovery.discoveryClientUrl;
+              const inside = actual==='http://127.0.0.1:11002';
+              const stock = /^http:\/\/host\.(docker|containers)\.internal:11002\/?$/.test(actual);
+              const portChanged = String(cfg.ports?.https)==='11443';
+              console.log('CORE local client',inside,'stock alias',stock,'published HTTPS override',portChanged);
+              if (portChanged || !(process.argv[2]==='local' ? inside : stock)) process.exit(1);
+          } catch {
+              console.error('Could not verify the Core discovery setting');
+              process.exit(1);
+          }
+          JS
+          }
+          # A vendor launch may legitimately be idle. Compare the same
+          # incoming device announcement during shared operation and after rollback.
+          check_announcement() {
+            local pid monitor
+            pid=$(d inspect -f '{{.State.Pid}}' "$server")
+            timeout -k 2 12 nsenter -t "$pid" -n tcpdump -i lo -p -lnn -q -c 1 -s 100 \
+              'udp and dst host 127.255.255.255 and dst port 10001 and udp[4:2] = 41' >announcement.log 2>capture.log &
+            monitor=$!
+            for try in {1..30}; do
+              grep -q 'listening on lo' capture.log && break
+              sleep .1
+            done
+            grep -q 'listening on lo' capture.log
+            client 151 python3 - <<'PY'
+          import socket, struct
+          def tlv(tag, value):
+              return struct.pack("!BH", tag, len(value)) + value
+          data=tlv(1,bytes.fromhex('020000000001'))+tlv(11,b'lab')+tlv(20,b'test-switch')
+          frame=struct.pack("!BBH",1,0,len(data))+data
+          assert len(frame)==33
+          with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+              s.bind(('192.0.2.151',0))
+              s.settimeout(1.4)
+              s.sendto(frame,('192.0.2.203',10001))
+              try:
+                  s.recv(4096)
+              except socket.timeout:
+                  pass
+              else:
+                  raise AssertionError("Unexpected reply to a device announcement")
+          PY
+            wait "$monitor"
+            grep -Fq '127.255.255.255.10001: UDP, length 33' announcement.log
+            echo "DEVICE $phase announcement reached local discovery, no LAN reply"
+          }
+          cat > dual.py <<'PY'
+          import socket, sys, time
+          from pathlib import Path
+          from client import HOST, PROBES, validate
+
+          address = "192.0.2." + sys.argv[1]
+          assert address in ("192.0.2.151", "192.0.2.152")
+          port = int(sys.argv[2])
+          opened = sys.argv[3] == "open"
+          with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+              sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+              sock.bind((address, port))
+              for q, header in PROBES:
+                  sock.sendto(bytes.fromhex(q), ("255.255.255.255",10001))
+                  end = time.monotonic() + 1.1
+                  replies = []
+                  while time.monotonic() < end:
+                      sock.settimeout(max(0.001, end - time.monotonic()))
+                      try:
+                          packet, peer = sock.recvfrom(65535)
+                      except socket.timeout:
+                          break
+                      assert validate(packet, header, 11443) == Path("console").read_bytes()
+                      replies.append(peer)
+                  print("DUAL", address, sys.argv[3], q, "replies", replies, flush=True)
+                  if opened:
+                      assert replies and all(peer == (HOST, 10001) for peer in replies), replies
+                  else:
+                      assert not replies, replies
+          PY
+          for phase in plain reverted; do
+            python3 configure.py "$phase"
+            compose up -d --pull never --force-recreate
+            test "$(d ps -aq | wc -l)" = 1
+            test "$(d inspect -f '{{.Image}}' "$server")" = "$expected"
+            test "$(d inspect -f '{{.HostConfig.Privileged}}' "$server")" = false
+            gw=$(d inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' "$server")
+            python3 -c 'import ipaddress as i,sys; assert i.ip_address(sys.argv[1]) in i.ip_network("172.16.0.0/12")' "$gw"
+            test "$(d inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Destination}}{{end}}{{end}}' "$server" | grep -c '^/')" = 7
+            echo "Boot $phase gateway $gw, seven persistent mounts"
+            started=$SECONDS
+            until exec_lab sh -ec '
+              systemctl is-system-running --quiet
+              for svc in unifi-core unifi uos-discovery-client uos-discovery-forwarder postgresql@14-main rabbitmq-server ulp-go; do
+                systemctl is-active --quiet "$svc"
+              done
+              test "$(curl -fsS -w "%{http_code}" --max-time 3 -o /dev/null http://127.0.0.1/api/ping)" = 204
+              ss -lnt | grep -q ":8080 "
+              ss -lnt | grep -q ":8443 "
+            ' >/dev/null 2>&1 && [[ "$(d inspect -f '{{.State.Health.Status}}' "$server")" == healthy ]] &&
+              client 151 curl --noproxy '*' -kfSs --max-time 6 -o /dev/null https://192.0.2.203:11443/; do
+              if (( SECONDS-started > 260 )); then
+                exec_lab systemctl --failed --no-pager
+                exit 1
+              fi
+              sleep 4
+            done
+            echo "Ready $phase after $((SECONDS-started)) seconds"
+            exec_lab test ! -e /run/uos-discovery-window
+            exec_lab test ! -e /run/uos-discovery-proxy
+            exec_lab sh -ec 'test -z "${UOS_DISCOVERY_LOOPBACK+x}"'
+            if [[ $phase == factory || $phase == strict || $phase == reverted ]]; then
+              exec_lab sh -ec 'test -z "${UOS_DISCOVERY_PROXY_WINDOW+x}"'
+            else
+              exec_lab sh -ec 'test "$UOS_DISCOVERY_PROXY_WINDOW" = true'
+              test "$(window status)" = closed
+            fi
+            main=$(exec_lab systemctl show uos-discovery-client -p MainPID --value)
+            test "$main" -gt 1
+            exec_lab grep -Fq /usr/bin/uos-discovery-client "/proc/$main/maps"
+            exec_lab systemctl show -p FragmentPath -p DropInPaths -p NRestarts uos-discovery-client
+            d logs "$server" 2>&1 | grep -Ei 'Local handling enabled|Keeping the original UniFi discovery launch|Setting APP_VERSION|Setting APP_MODEL' || true
+            if exec_lab grep -Fq /usr/local/lib/uos-discovery-loop.so "/proc/$main/maps"; then
+              [[ $phase == shared || $phase == plain ]]
+              check_core local
+              echo "SCOPE automatic handling active in $phase without a secondary flag"
+            else
+              [[ $phase == factory || $phase == strict || $phase == control || $phase == reverted ]]
+              exec_lab test ! -e /run/systemd/system/unifi-core.service.d/99-uos-lan-report.conf
+              check_core stock
+              echo "SCOPE original launch verified in $phase"
+            fi
+            if [[ $phase == plain ]]; then
+              probe 151 pin
+              exec_lab sh -ec 'test -z "${UOS_DISCOVERY_CIDRS+x}" && test -z "${UOS_MANAGEMENT_PORT+x}"'
+              client 151 python3 dual.py 151 43600 closed
+              window open
+              sleep 12
+              idle=$(window status)
+              echo "OVS idle $idle"
+              [[ $idle == open* && $idle != *"probes used"* ]]
+              for stage in before after; do
+                if [[ $stage == before ]]; then
+                  port=43601
+                else
+                  port=43602
+                  # Pull the active virtual cable and wait for the backup to take over.
+                  ip -n uos-switch link set "p-$old" down
+                  for attempt in {1..40}; do
+                    new=$(active)
+                    [[ -n "$new" && "$old" != "$new" ]] && break
+                    sleep .15
+                  done
+                  [[ "$old" != "$new" && ( "$new" == eth0 || "$new" == eth1 ) ]]
+                  sleep 1
+                  echo "OVS active-backup switched $old -> $new"
+                  nas cat /proc/net/bonding/bond0
+                fi
+                for id in 151 152; do
+                  client "$id" python3 dual.py "$id" "$port" open
+                  client "$id" python3 mobile-client.py "$id" dualHTTPS
+                done
+                echo "OVS $stage $(window status)"
+              done
+              window close
+              client 152 python3 dual.py 152 43603 closed
+              check_announcement
+              test "$(exec_lab systemctl show uos-discovery-client -p MainPID --value)" = "$main"
+              echo 'OVS verified both clients and closed windows'
+              window open
+            else
+              if window open; then exit 1; fi
+              client 151 python3 dual.py 151 43604 closed
+              check_announcement
+              echo 'OVS restored original launch and one-way announcements'
+            fi
+            test "$(d inspect -f '{{.RestartCount}}' "$server")" = 0
+            for unit in uos-discovery-forwarder rabbitmq-server unifi-core uos-discovery-client; do
+              test "$(exec_lab systemctl show "$unit" -p NRestarts --value)" = 0
+            done
+            exec_lab systemctl is-system-running --quiet
+            echo "PASS $phase one container, zero restarts"
+          done
+          compose down --timeout 60
+          test -z "$(d ps -aq)"
+          LAB
+          bash -n guest-tests.sh
+          sudo install -m 755 guest-tests.sh "$guest/lab/guest-tests.sh"
+          cat > run-guest <<'RUN'
+          #!/bin/bash
+          set -u
+          exec >/dev/ttyS0 2>&1
+          echo "UOS_GUEST_START"
+          uname -r
+          systemctl --version
+          nproc
+          if [[ "$(uname -r)" == 4.4.302+ ]]; then
+            zcat /proc/config.gz | grep -E '^CONFIG_(SYNO_NF_NAT_WORKAROUND|SYNO_CGROUP_SKIP_MEMCG|CGROUPS|CGROUP_DEVICE|MEMCG|CGROUP_CPUACCT|BLK_CGROUP)='
+          fi
+          grep -m1 'model name' /proc/cpuinfo || true
+          if grep -qw avx /proc/cpuinfo; then
+            echo "Unexpected AVX support"
+            rc=1
+          else
+            echo "No AVX advertised"
+            cd /lab || exit 1
+            bash /lab/guest-tests.sh
+            rc=$?
+          fi
+          printf '\nUOS_GUEST_RESULT=%s\n' "$rc"
+          sync
+          systemctl --force --force poweroff
+          RUN
+          sudo install -m 755 run-guest "$guest/lab/run-guest"
+          sudo tee "$guest/etc/systemd/system/uos-lab.service" <<'SERVICE'
+          [Unit]
+          Description=Offline UniFi OS compatibility suite
+          After=local-fs.target systemd-journald.service systemd-remount-fs.service
+          [Service]
+          Type=simple
+          Delegate=yes
+          TasksMax=infinity
+          ExecStart=/lab/run-guest
+          StandardOutput=tty
+          StandardError=tty
+          TTYPath=/dev/ttyS0
+          SERVICE
+          sudo ln -s ../uos-lab.service "$guest/etc/systemd/system/multi-user.target.wants/uos-lab.service"
+          sudo install -m 644 archive/unifi-os-server-amd64.tar.gz "$guest/lab/images.tar"
+          # Build directly into a sparse file. No host partitions or network interfaces.
+          truncate -s 20G lab.raw
+          sudo mkfs.ext4 -q -F -O ^orphan_file,^metadata_csum_seed,^metadata_csum,^64bit -d "$guest" lab.raw
+          sudo chown "$(id -u):$(id -g)" lab.raw
+          df -h .
+      - name: Check discovery and pinned HTTPS before and after losing the active link
+        run: |
+          set -euo pipefail
+          (cd out && sha256sum -c SHA256SUMS && cat source.txt)
+          qemu=(qemu-system-x86_64)
+          accel=tcg
+          if [[ -c /dev/kvm ]]; then
+            accel=kvm
+            if [[ ! -w /dev/kvm ]]; then
+              # Give only this unprivileged process access to the runner's KVM group.
+              qemu=(sudo -n setpriv --reuid="$(id -u)" --regid="$(id -g)" --groups="$(stat -c %g /dev/kvm)" --no-new-privs qemu-system-x86_64)
+            fi
+          fi
+          echo "QEMU acceleration $accel"
+          # Mask AVX. Four logical processors, a dedicated guest disk, no LAN connection.
+          cmdline="root=/dev/vda rootfstype=ext4 rw console=ttyS0,115200 panic=1 loglevel=6 systemd.show_status=no systemd.unified_cgroup_hierarchy=0 systemd.legacy_systemd_cgroup_controller=1 cgroup_enable=memory swapaccount=1 net.ifnames=0 bonding.max_bonds=0"
+          touch serial.log
+          (sleep 170; if ! grep -q UOS_GUEST_START serial.log; then echo "::error::No guest startup marker"; if [[ -s vm.pid ]]; then kill -TERM "$(cat vm.pid)" || true; fi; fi) &
+          guard=$!
+          trap 'kill "$guard" 2>/dev/null || true' EXIT
+          timeout -k 10 2100 "${qemu[@]}" -accel "$accel" -cpu Nehalem -m 4096 -smp 4 \
+            -kernel out/bzImage -append "$cmdline" -pidfile vm.pid -nic none -display none -monitor none -serial stdio \
+            -device virtio-rng-pci -drive file=lab.raw,format=raw,if=virtio -no-reboot 2>&1 | \
+            stdbuf -oL tr -d '\r' | tee serial.log | sed -u '/MOBILE_DATA/d;s/^/guest | /'
+          if [[ "$FLAVOUR" == geminilake ]]; then
+            grep -Fxq 'Kernel 4.4.302+ cgroups 1' serial.log
+            grep -Fxq 'CONFIG_SYNO_NF_NAT_WORKAROUND=y' serial.log
+            grep -Fxq 'CONFIG_SYNO_CGROUP_SKIP_MEMCG=y' serial.log
+          fi
+          grep -Fxq 'UOS_GUEST_RESULT=0' serial.log
+          grep -q '^OVS active-backup switched ' serial.log
+          grep -q '^OVS verified both clients' serial.log
+          grep -q '^OVS restored original launch' serial.log
+          test "$(grep -c '^DUAL pinned HTTPS .* 200$' serial.log)" = 4
+          test "$(grep -c '^DUAL .* open ' serial.log)" = 8
+          test "$(grep -c '^DUAL .* closed ' serial.log)" = 6
+          grep -q '^PASS plain ' serial.log
+          grep -q '^PASS reverted ' serial.log
+          {
+            echo '### Open vSwitch with a dual-link bond, simulated switch and no external NIC'
+            echo '~~~'
+            grep -E '^(Kernel |Driver |Engine |No AVX|Boot |Ready |Pinned |PASS |DEVICE |CORE |SCOPE |DUAL |OVS )' serial.log
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
