@@ -1,4 +1,4 @@
-name: Check UniFi bridge capabilities without starting services
+name: Inspect published UniFi discovery service options
 on:
   push:
     branches: [ci/verify-bridge-248]
@@ -9,24 +9,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
-      - name: Inspect the pinned base image offline
+      - name: Inspect the packaged unit and executable help offline
         run: |
           set -euo pipefail
           base=ghcr.io/lemker/uosserver:afd1c817e292-multiarch
           docker pull "$base"
-          docker run --rm --network none --read-only --cap-drop ALL --entrypoint /bin/sh "$base" -ec '
-            cat /etc/debian_version
-            for cmd in nft iptables iptables-legacy iptables-legacy-save iptables-legacy-restore ip java perl jq python3 ss node; do
-              command -v "$cmd" || echo "Absent $cmd"
-            done
-            dpkg-query -W | grep -Ei "iptables|libip4tc|xtables|nftable|discovery|unifi|iproute2|libnfnetlink" || true
-            find /etc/systemd/system /usr/lib/systemd/system -iname "*discovery*" -print
-            for file in /usr/lib/systemd/system/*discovery* /etc/systemd/system/*discovery*; do
-              test -f "$file" || continue
-              grep -E "^(Description|ExecStart|User|Group|Type|EnvironmentFile)=" "$file" || true
-            done
-            find /usr/lib /usr/share /etc -iname "*discovery*" -not -path "*/node_modules/*" | head -45
-            for dir in /usr/lib/unifi/data /usr/lib/unifi/conf /etc/unifi /etc/uos-discovery-client; do
-              if test -d "$dir"; then grep -iEh "^(#|)([a-z_.]*discovery[a-z_.]*)=" "$dir"/*.properties 2>/dev/null | cut -d= -f1 || true; fi
-            done
+          docker run --rm --network none --read-only --cap-drop ALL --tmpfs /run --tmpfs /tmp --entrypoint /bin/sh "$base" -ec '
+            cat /usr/lib/systemd/system/uos-discovery-client.service
+            dpkg-query -s uos-discovery-client | grep -E "^(Version|Description|Depends):"
+            ldd /usr/bin/uos-discovery-client || true
+            command -v gcc || true
+            timeout -k 1 3 /usr/bin/uos-discovery-client --help 2>&1 | head -50
           '
+          temp=$(docker create --network none "$base")
+          trap 'docker rm -v "$temp" >/dev/null' EXIT
+          docker cp "$temp:/usr/bin/uos-discovery-client" ./program
+          file ./program
+          readelf -Ws ./program | awk '$7=="UND" && $8 ~ /^(sendto|sendmsg|sendmmsg|uv_udp_send|boost|bind@|uv_udp_try_send)/ {print $8}' | head -14
+
