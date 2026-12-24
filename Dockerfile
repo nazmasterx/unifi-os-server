@@ -21,4 +21,5 @@ COPY uos-endpoint.cjs /usr/local/sbin/uos-endpoint.cjs
 COPY uos-entrypoint.sh /root/uos-entrypoint.sh
 
 RUN ["chmod", "+x", "/usr/local/sbin/uos-discovery-forwarder", "/root/uos-entrypoint.sh"]
+RUN ["ln", "-s", "/usr/local/sbin/uos-discovery-forwarder", "/usr/local/sbin/uos-discovery-proxy"]
 ENTRYPOINT ["/root/uos-entrypoint.sh"]
