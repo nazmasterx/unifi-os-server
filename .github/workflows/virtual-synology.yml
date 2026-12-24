@@ -1,51 +1,52 @@
-name: Virtual Synology upgrade and rollback
+name: Virtual Synology discovery, RabbitMQ and lifecycle
 on:
   push:
     branches: [ci/verify-bridge-248]
     paths: [.github/workflows/virtual-synology.yml]
 
-permissions:
-  actions: read
+permissions: {}
 jobs:
   lab:
-    name: One bridged UniFi container on Docker 24.0.2
+    name: Synology profile on native ${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
-        profile: [standard, wait-for-broker]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 24
+        include:
+          - { arch: amd64, runner: ubuntu-24.04, cpu: x86_64 }
+          - { arch: arm64, runner: ubuntu-24.04-arm, cpu: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
     env:
-      PROFILE: ${{ matrix.profile }}
-      CPU: x86_64
-      BASE: ab198547154ddb38377acc3c7762997b04f48db2
-      IMAGE: unifi-os-server:6.0.24-discovery-c6524a93
-      EXPECTED: sha256:6703123deea33ad341328a3446d9589cdfa3434fc210a373d78d668df24a653f
+      ARCH: ${{ matrix.arch }}
+      CPU: ${{ matrix.cpu }}
+      BROKER_FIX: 4af76fc855ddff7090c4cbd59642bbf3a679b73a
+      DISCOVERY: f9ff3d148cc71c62a1ade12d9ec2abcbcb062b0b
     steps:
-      - name: Verify the exact AMD64 archive from run 51473253027
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Build both pinned sources and check the image entrypoints
         run: |
           set -euo pipefail
           test "$(uname -m)" = "$CPU"
-          curl -fsSL --proto '=https' --retry 3 --max-time 240 -o release.zip \
-            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/17720309570/zip"
-          echo 'a8c1f4ab8753a2996f3d085f5884e7eaa67eca555f5c4f4ca429c7c2c41d085f  release.zip' | sha256sum -c -
-          unzip -q release.zip -d archive
-          cd archive
-          echo '6ca74c6107ac593950ae2dbbf4d264dbcb39a8cf50b0811951bed6b4c1afd253  unifi-os-server-amd64.tar.gz' | sha256sum -c -
-          test "$(tail -1 BUILD.txt)" = "$IMAGE"
-          cat BUILD.txt
-      - name: Prepare the unmodified 6.0.24 baseline and Docker with Compose 2.20.1
+          build() {
+            local dir=$1 sha=$2
+            git init -q "$dir"
+            git -C "$dir" fetch -q --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$sha"
+            git -C "$dir" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+            grep -F 'APP_VERSION="6.0.24"' "$dir/Dockerfile"
+            bash -n "$dir/uos-entrypoint.sh"
+            python3 "$dir/test-rabbitmq-ready.py"
+            docker build --pull --network=none --platform "linux/$ARCH" -t "lab/$dir:local" "$dir"
+            test "$(docker image inspect "lab/$dir:local" -f '{{.Architecture}}')" = "$ARCH"
+          }
+          build baseline "$BROKER_FIX"
+          build candidate "$DISCOVERY"
+          cmp baseline/docker-compose.yaml candidate/docker-compose.yaml
+          cmp <(sed -n '/^# Apply Synology patches/,/^# Set UOS_SYSTEM_IP/p' baseline/uos-entrypoint.sh) \
+              <(sed -n '/^# Apply Synology patches/,/^# Set UOS_SYSTEM_IP/p' candidate/uos-entrypoint.sh)
+          (cd candidate && perl -c uos-discovery-forwarder.pl && python3 test-management.py && node --test test-endpoint.cjs)
+      - name: Prepare stock Docker 24.0.2, Compose 2.20.1 and the isolated clients
         run: |
           set -euo pipefail
-          git init -q upstream
-          git -C upstream fetch -q --no-tags --depth=1 https://github.com/lemker/unifi-os-server.git "$BASE"
-          git -C upstream checkout -q --detach FETCH_HEAD
-          test "$(git -C upstream rev-parse HEAD)" = "$BASE"
-          grep -F 'APP_VERSION="6.0.24"' upstream/Dockerfile
-          docker build --pull --network=none -t lab/upstream:local upstream
           # 24.0.2 predates the .sha256 sidecars. Compare each executable with
           # the Docker Official Image, which is only unpacked and never run.
           lab="$RUNNER_TEMP/udp24"
@@ -72,7 +73,7 @@ jobs:
           (
             cd "$lab/config/cli-plugins"
             url=https://github.com/docker/compose/releases/download/v2.20.1
-            file=docker-compose-linux-x86_64
+            file="docker-compose-linux-$CPU"
             for asset in "$file" "$file.sha256"; do
               curl -fsSL --proto '=https' --retry 3 -o "$asset" "$url/$asset"
             done
@@ -82,7 +83,7 @@ jobs:
           )
           export DOCKER_CONFIG="$lab/config"
           "$lab/docker/docker" compose version
-          "$lab/docker/docker" compose -f upstream/docker-compose.yaml config --format json > template.json
+          "$lab/docker/docker" compose -f candidate/docker-compose.yaml config --format json > template.json
           cat > client.py <<'PY'
           """Run inside one isolated test LAN client namespace. Only the MAC goes to stdout."""
           import argparse
@@ -128,7 +129,6 @@ jobs:
               parser.add_argument("port", type=int)
               parser.add_argument("--malformed", action="store_true")
               parser.add_argument("--bind", type=int)
-              parser.add_argument("--observe-peer", action="store_true")
               args = parser.parse_args()
               if args.malformed and args.expected != "quiet":
                   parser.error("--malformed requires quiet")
@@ -154,7 +154,7 @@ jobs:
                       except socket.timeout:
                           sys.exit(f"{label} no reply to {query}")
                       print(f"{label} port {local} got {query} from {peer[0]}:{peer[1]}", file=sys.stderr)
-                      if peer[0] != HOST or (peer[1] != 10001 and not args.observe_peer):
+                      if peer != (HOST, 10001):
                           sys.exit(f"{label} unexpected peer {peer}")
                       current = validate(packet, header, args.port)
                       if mac is not None and mac != current:
@@ -175,12 +175,80 @@ jobs:
           if __name__ == "__main__":
               main()
           PY
+          cat > transport.py <<'PY'
+          """Check discovery order inside one of the two isolated client namespaces."""
+          import argparse
+          import socket
+          import sys
+          import time
+
+          from client import HOST, PROBES, validate
+
+
+          def run(client):
+              if {name for _, name in socket.if_nameindex()} != {"lo", "lan0"}:
+                  sys.exit("Expected an isolated client with only loopback and lab LAN")
+              address = f"192.0.2.{client}"
+              console = None
+
+              def probe(sock, mode, expect):
+                  nonlocal console
+                  target = HOST if mode == "direct" else "255.255.255.255"
+                  label = f"{address}:{sock.getsockname()[1]} {mode} {expect}"
+                  peers = []
+                  for query, header in PROBES:
+                      sock.sendto(bytes.fromhex(query), (target, 10001))
+                      try:
+                          packet, peer = sock.recvfrom(65535)
+                      except socket.timeout:
+                          if expect not in ("quiet", "observe"):
+                              sys.exit(f"{label} missing response for {query}")
+                          continue
+                      if expect == "quiet" or peer[0] != HOST or not peer[1]:
+                          sys.exit(f"{label} unexpected peer {peer}")
+                      if expect == "published" and peer[1] != 10001:
+                          sys.exit(f"{label} wrong source port {peer[1]}")
+                      mac = validate(packet, header, 11443)
+                      if console is not None and console != mac:
+                          sys.exit(f"{label} inconsistent console MAC")
+                      console = mac
+                      peers.append(peer[1])
+                  print(f"{label} {len(peers)}/2 valid replies, source ports {peers}", file=sys.stderr)
+                  if expect == "mixed" and any(port != 10001 for port in peers):
+                      print(f"{label} broadcast source port changed after direct probes", file=sys.stderr)
+                  if expect == "observe" and client == 152 and peers:
+                      print(f"{label} directed traffic also answered after broadcast with proxy open", file=sys.stderr)
+
+              # Each order uses one socket for its entire lifetime. Changing the port
+              # between orders keeps the previous flow from contaminating the next.
+              direct = "published" if client == 151 else "quiet"
+              cases = (
+                  (41121, (("broadcast", "published"),)),
+                  (41122, (("direct", direct), ("broadcast", "mixed"))),
+                  (41123, (("broadcast", "published"), ("direct", "observe"))),
+              )
+              for local, order in cases:
+                  with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                      sock.bind((address, local))
+                      sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                      sock.settimeout(1.5)
+                      for mode, expect in order:
+                          probe(sock, mode, expect)
+                          time.sleep(1.2)  # Respect the proxy's shared rolling limit.
+              print(console.hex(":"))
+
+
+          if __name__ == "__main__":
+              parser = argparse.ArgumentParser()
+              parser.add_argument("client", type=int, choices=(151, 152))
+              run(parser.parse_args().client)
+          PY
           cat > configure.py <<'PY'
           import json, os, pathlib, sys
           phase = sys.argv[1]
           s = json.loads(pathlib.Path("template.json").read_text())["services"]["unifi-os-server"]
           assert s["container_name"] == "unifi-os-server" and s["image"] == "ghcr.io/lemker/unifi-os-server:latest"
-          s["image"] = os.environ["IMAGE"] if phase in ("upgrade","recreate") else os.environ["ORIGINAL"]
+          s["image"] = os.environ["IMAGE"] if phase not in ("original","rollback") else os.environ["ORIGINAL"]
           s.pop("pids_limit", None)
           s.pop("networks", None)
           s["restart"] = "unless-stopped"
@@ -196,14 +264,22 @@ jobs:
           s["volumes"] = ["/sys/fs/cgroup:/sys/fs/cgroup:rw"] + [f"{k}:{v}" for k,v in mounts.items()]
           s["ports"] = [f"{host}:11443:443/tcp", "8080:8080/tcp", "6789:6789/tcp",
                         "3478:3478/udp", "5514:5514/udp", "10001:10002/udp"]
-          if phase in ("upgrade", "recreate"):
+          if phase in ("upgrade", "recreate", "soak"):
               s["environment"].update(UOS_MANAGEMENT_IP=host, UOS_MANAGEMENT_PORT="11443",
                                       UOS_DISCOVERY_PROXY_WINDOW="true")
+          if phase in ("upgrade","soak"):
+              s["environment"]["UOS_DISCOVERY_CIDRS"] = "192.0.2.151/32"
           if phase == "upgrade":
-              s["environment"].update(UOS_DISCOVERY_CIDRS="192.0.2.151/32", UOS_CLOUD_REPORT_OVERRIDE="true")
+              s["environment"]["UOS_CLOUD_REPORT_OVERRIDE"] = "true"
           pathlib.Path("lab.json").write_text(json.dumps({"services":{"unifi-os-server":s}, "volumes":{k:{} for k in mounts}}))
           PY
-      - name: Boot stock, upgrade, recreate with only local discovery and roll back
+          # Extract only a diagnostic client if needed. Never edit host rules.
+          if ! command -v conntrack >/dev/null; then
+            mkdir -p ctdiag
+            (cd ctdiag && apt-get download conntrack libnfnetlink0 libnetfilter-conntrack3 libnetfilter-cthelper0 libnetfilter-cttimeout1 libnetfilter-queue1 &&
+              for pkg in *.deb; do dpkg-deb -x "$pkg" root; done) || echo "Optional conntrack client unavailable"
+          fi
+      - name: Boot the RabbitMQ fix, upgrade, recreate, exercise discovery and roll back
         run: |
           set -Eeuo pipefail
           phase=setup
@@ -256,49 +332,20 @@ jobs:
           test "$(d version --format '{{.Server.Version}}')" = 24.0.2
           test "$(d compose version --short | sed 's/^v//')" = 2.20.1
           d info --format 'Kernel {{.KernelVersion}} cgroups {{.CgroupVersion}}'
-          docker image save lab/upstream:local | d image load
-          d image load -i "$PWD/archive/unifi-os-server-amd64.tar.gz"
+          export ORIGINAL=lab/baseline:local IMAGE="unifi-os-server:6.0.24-discovery-${DISCOVERY:0:8}"
+          docker image tag lab/candidate:local "$IMAGE"
+          EXPECTED=$(docker image inspect "$IMAGE" -f '{{.Id}}')
+          docker image save "$ORIGINAL" "$IMAGE" | d image load
           test "$(d image inspect "$IMAGE" -f '{{.Id}}')" = "$EXPECTED"
-          echo "Verified loaded image $EXPECTED"
-          export ORIGINAL=lab/upstream:local
-          if [[ "$PROFILE" == wait-for-broker ]]; then
-            # Two disposable derivatives use an ordered drop-in instead of changing
-            # any vendor file. Only the discovery derivative is saved after success.
-            mkdir broker
-            cat > broker/Dockerfile <<'DOCKER'
-          ARG SOURCE
-          FROM ${SOURCE}
-          COPY ready.conf /etc/systemd/system/rabbitmq-server.service.d/00-uos-ready.conf
-          COPY check.sh /usr/local/libexec/uos-rabbitmq-ready
-          DOCKER
-            cat > broker/ready.conf <<'CONF'
-          [Service]
-          ExecStartPost=/bin/sh /usr/local/libexec/uos-rabbitmq-ready
-          CONF
-            cat > broker/check.sh <<'READY'
-          #!/bin/sh
-          set -eu
-          # The Synology profile uses Type=simple. The regular unit uses notify.
-          if ! grep -qx 'Type=simple' /etc/systemd/system/rabbitmq-server.service.d/override.conf 2>/dev/null; then exit 0; fi
-          for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
-            if timeout 10 /usr/sbin/rabbitmqctl -q await_startup >/dev/null 2>&1; then exit 0; fi
-            sleep 1
-          done
-          echo 'RabbitMQ failed to start before UniFi post-start configuration' >&2
-          exit 1
-          READY
-            build_lab() {
-              sudo env DOCKER_BUILDKIT=0 DOCKER_HOST="$sock" DOCKER_CONFIG="$RUNNER_TEMP/udp24/config" "$bin/docker" build \
-                --network=none --pull=false --build-arg "SOURCE=$1" -t "$2" broker
-            }
-            build_lab "$ORIGINAL" lab/upstream:ready
-            ORIGINAL=lab/upstream:ready
-            fixed="unifi-os-server:6.0.24-discovery-ready-${GITHUB_SHA:0:8}"
-            build_lab "$IMAGE" "$fixed"
-            IMAGE=$fixed
-            EXPECTED=$(d image inspect "$IMAGE" -f '{{.Id}}')
-            echo "Testing derivative $IMAGE $EXPECTED"
-          fi
+          echo "Loaded native $ARCH image $IMAGE $EXPECTED"
+          observe_flows() {
+            local tool libs
+            tool=$(command -v conntrack || find "$PWD/ctdiag/root" -name conntrack -type f -print -quit 2>/dev/null || true)
+            [[ -n "$tool" ]] || return 0
+            libs=$(find "$PWD/ctdiag/root" -type d -name '*-linux-gnu' 2>/dev/null | paste -sd : || true)
+            sudo ip netns exec uos-server env LD_LIBRARY_PATH="$libs" "$tool" -L -p udp 2>/dev/null |
+              grep -E 'sport=4112[123] |dport=4112[123] ' | head -20 || true
+          }
           server=unifi-os-server
           exec_lab() { d exec "$server" "$@"; }
           web() { client "$1" curl --noproxy '*' -kfSs --max-time 6 -o /dev/null https://192.0.2.203:11443/; }
@@ -341,9 +388,10 @@ jobs:
             exec_lab stat -c '%n %y' /etc/systemd/system/uos-discovery-forwarder.service
           }
           restart_test() {
-            local pid new flag fragment start
+            local pid new flag fragment start before
             fragment=$(exec_lab sha256sum /etc/systemd/system/uos-discovery-forwarder.service)
             inspect_units
+            before=$(exec_lab systemctl show "$unit" -p MainPID --value)
             flag=$(exec_lab systemctl show "$unit" -p NeedDaemonReload --value)
             echo "Reload requested before restart = $flag"
             if [[ "$flag" == yes ]]; then
@@ -352,6 +400,9 @@ jobs:
             fi
             pid=$(exec_lab systemctl show "$unit" -p MainPID --value)
             test "$pid" -gt 0
+            test "$pid" = "$before"
+            test "$(exec_lab systemctl show "$unit" -p NeedDaemonReload --value)" = no
+            test "$fragment" = "$(exec_lab sha256sum /etc/systemd/system/uos-discovery-forwarder.service)"
             window open
             both reply
             start=$SECONDS
@@ -378,7 +429,7 @@ jobs:
           printf '### Isolated Synology profile on Docker 24.0.2 and Compose 2.20.1\n\n' >> "$GITHUB_STEP_SUMMARY"
           previous=''
           broker_failed=0
-          for phase in original upgrade recreate rollback; do
+          for phase in original upgrade recreate soak rollback; do
             echo "::group::$phase"
             python3 configure.py "$phase"
             compose up -d --pull never --force-recreate
@@ -396,7 +447,7 @@ jobs:
           assert [(m["Source"],m["Destination"]) for m in items if m["Type"]=="bind"]==[("/sys/fs/cgroup","/sys/fs/cgroup")]'
             started=$SECONDS
             next_report=75
-            echo "Profile $PROFILE"
+            echo "Checking $phase on $ARCH"
             if [[ "$phase" == original ]]; then
               sleep 5
               exec_lab sh -c 'systemctl cat rabbitmq-server' | grep -E "^# /|^Type=|^ExecStart|^Restart=|^Timeout" | cut -d " " -f 1 || true
@@ -447,9 +498,9 @@ jobs:
             exec_lab systemctl show rabbitmq-server -p Type -p NRestarts -p ActiveState -p SubState
             post=$(exec_lab systemctl show rabbitmq-server -p ExecStartPost --value)
             echo "$post" | grep -Eo "path=[^ ;]+|status=[^ ;]+" || true
-            if [[ "$PROFILE" == wait-for-broker ]]; then
-              [[ "$post" == *"/usr/local/libexec/uos-rabbitmq-ready"*"path=/usr/sbin/rabbitmqctl"* ]] || { echo "::error::No readiness check before vendor hook"; exit 1; }
-            fi
+            [[ "$post" == *"/usr/local/libexec/uos-rabbitmq-ready"*"path=/usr/sbin/rabbitmqctl"* ]] || { echo "::error::No readiness check before vendor hook"; exit 1; }
+            test "$(grep -o 'path=/usr/sbin/rabbitmqctl' <<< "$post" | wc -l)" = 2
+            test "$(grep -o 'status=0' <<< "$post" | wc -l)" -ge 3
             broker=pass
             if ! exec_lab systemctl is-active --quiet rabbitmq-server ||
                ! timeout 25 sudo env DOCKER_HOST="$sock" "$bin/docker" exec "$server" rabbitmqctl -q await_startup >/dev/null 2>&1 ||
@@ -461,6 +512,7 @@ jobs:
             fi
             echo "$phase RabbitMQ startup and AMQP listener $broker"
             restarts=$(exec_lab systemctl show rabbitmq-server -p NRestarts --value)
+            test "$restarts" = 0
             echo "$phase API and HTTPS ready after ${elapsed}s"
             test -z "$(sudo ip -n uos-server route show default)"
             exec_lab sh -ec '
@@ -518,19 +570,25 @@ jobs:
                 check_window open
                 both reply
                 cmp "$lab/direct" "$lab/a"
-                # Both clients just used 41112 for directed probes. Compare replies
-                # on that reused source port with the pure broadcast control 41111.
-                sleep 2
-                both reply --bind 41112 --observe-peer
-                cmp "$lab/direct" "$lab/a"
-                if command -v conntrack >/dev/null; then
-                  sudo ip netns exec uos-server conntrack -L -p udp 2>/dev/null | grep -E "sport=4111[12] |dport=4111[12] " | head -12 || true
-                fi
-                sleep 2
+                # The proxy-only command must not enable direct replies.
+                udp 151 directed quiet --bind 41118
                 both quiet --malformed
                 udp 152 directed quiet --bind 41115
                 window close
                 check_window closed
+                both quiet
+                window open --direct
+                check_window open
+                exec_lab test ! -e /run/uos-discovery-window
+                client 151 python3 transport.py 151 > "$lab/t151" & t1=$!
+                client 152 python3 transport.py 152 > "$lab/t152" & t2=$!
+                wait "$t1"
+                wait "$t2"
+                cmp "$lab/t151" "$lab/t152"
+                cmp "$lab/t151" "$lab/direct"
+                observe_flows
+                window close
+                udp 151 directed quiet --bind 41124
                 both quiet
                 restart_test
                 check_window open
@@ -539,6 +597,7 @@ jobs:
                 test "$(d inspect -f '{{.Image}}' "$server")" = "$EXPECTED"
                 if exec_lab systemctl is-active --quiet uos-endpoint; then exit 1; fi
                 check_window closed
+                if window open --direct; then echo "::error::A trusted list is mandatory for --direct"; exit 1; fi
                 window open
                 check_window open
                 both reply
@@ -548,10 +607,36 @@ jobs:
                 both quiet
                 window open
                 both reply
-                sleep 2
-                both reply --bind 41112 --observe-peer
                 window close
                 both quiet
+                ;;
+              soak)
+                test "$(d inspect -f '{{.Image}}' "$server")" = "$EXPECTED"
+                check_window closed
+                window open --direct
+                both reply
+                udp 151 directed reply --bind 41126 > "$lab/direct"
+                udp 152 directed quiet --bind 41126
+                sleep 61
+                check_window closed
+                udp 151 directed quiet --bind 41126
+                both quiet
+                # Repeated windows on the same instance, with no time manipulation.
+                for cycle in {1..12}; do
+                  window open --direct
+                  both reply
+                  udp 151 directed reply --bind 41127 > "$lab/trusted"
+                  cmp "$lab/trusted" "$lab/a"
+                  window close
+                  both quiet
+                  check_window closed
+                  exec_lab systemctl is-active --quiet rabbitmq-server
+                  test "$(exec_lab systemctl show rabbitmq-server -p NRestarts --value)" = 0
+                  test "$(exec_lab systemctl show uos-discovery-forwarder -p NRestarts --value)" = 0
+                  web 151
+                  sleep 3
+                  echo "Window cycle $cycle/12 passed"
+                done
                 ;;
             esac
             exec_lab systemctl is-system-running --quiet
@@ -570,21 +655,19 @@ jobs:
           test -z "$(d ps -aq)"
           echo "All UDP, HTTPS, identity and rollback checks finished."
           test "$broker_failed" = 0
-          echo "PASS for $PROFILE across all four phases with the same five named volumes."
-          if [[ "$PROFILE" == wait-for-broker ]]; then
-            mkdir -p output
-            d image save "$IMAGE" | gzip -1 > output/unifi-os-server-amd64.tar.gz
-            (cd output && sha256sum unifi-os-server-amd64.tar.gz | tee SHA256SUMS)
-            printf '%s\n' "$GITHUB_SHA" "$IMAGE" "$EXPECTED" > output/BUILD.txt
-          fi
-      - name: Save the tested AMD64 derivative for review
-        if: matrix.profile == 'wait-for-broker'
+          echo "PASS for $ARCH across all five boots with the same five named volumes."
+          # Save the image alone, never a running container or lab volume.
+          mkdir -p output
+          d image save "$IMAGE" | gzip -1 > "output/unifi-os-server-$ARCH.tar.gz"
+          (cd output && sha256sum "unifi-os-server-$ARCH.tar.gz" | tee SHA256SUMS)
+          printf '%s\n' "$DISCOVERY" "$IMAGE" "$EXPECTED" "$ARCH" > output/BUILD.txt
+      - name: Save the tested image for review
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: UniFi-OS-6.0.24-discovery-ready-amd64
+          name: UniFi-OS-6.0.24-discovery-ready-${{ matrix.arch }}
           path: output/
           compression-level: 0
-          retention-days: 7
+          retention-days: 14
           if-no-files-found: error
       - name: Stop the isolated lab
         if: always()
