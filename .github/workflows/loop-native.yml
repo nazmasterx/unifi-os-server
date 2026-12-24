@@ -1,4 +1,4 @@
-name: Check opt-in discovery loopback on native Docker 24.0.2
+name: Check automatic handling of reflected discovery probes on native Docker 24.0.2
 on:
   push:
     branches: [ci/verify-bridge-248]
@@ -17,7 +17,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 22
     env:
-      PR: 8d2dd5f2fd489e491fb2b2f04fd6e17591c78a84
+      PR: c42c9b8745858ede2dc5c682fbe4c41905ac0193
       ARCH: ${{ matrix.arch }}
       CPU: ${{ matrix.cpu }}
     steps:
@@ -121,8 +121,8 @@ jobs:
           # Retain the documented UDP mapping and bind HTTPS only to the private LAN.
           s["ports"] = ["192.0.2.1:11443:443/tcp", "10001:10002/udp", "192.0.2.1:8080:8080/tcp"]
           s["environment"].update(UOS_MANAGEMENT_IP="192.0.2.1", UOS_MANAGEMENT_PORT="11443",
-                                  UOS_DISCOVERY_CIDRS="192.0.2.2/32", UOS_CLOUD_REPORT_OVERRIDE="true",
-                                  UOS_DISCOVERY_PROXY_WINDOW="true", UOS_DISCOVERY_LOOPBACK="true")
+                                  UOS_DISCOVERY_CIDRS="192.0.2.2/32",
+                                  UOS_DISCOVERY_PROXY_WINDOW="true")
           pathlib.Path("lab.json").write_text(json.dumps({"services":{"unifi-os-server":s}}))
           PY
       - name: Validate both clients before, during and after explicit and timed closure
@@ -184,7 +184,7 @@ jobs:
           started=$SECONDS
           until exec_lab sh -ec '
             systemctl is-system-running --quiet
-            for service in unifi-core unifi uos-discovery-forwarder uos-discovery-client uos-endpoint; do
+            for service in unifi-core unifi uos-discovery-forwarder uos-discovery-client; do
               systemctl is-active --quiet "$service"
             done
             curl -fsS --max-time 3 -o /dev/null http://127.0.0.1/api/ping
@@ -218,6 +218,7 @@ jobs:
           test "$found" = 1
           echo "Verified stock Docker 24.0.2 UDP proxy and one bridged UniFi container"
 
+          exec_lab sh -ec 'test -z "${UOS_DISCOVERY_LOOPBACK+x}" && test "$UOS_DISCOVERY_PROXY_WINDOW" = true'
           check_scope() {
             local unit main
             for unit in uos-discovery-client uos-discovery-forwarder unifi-core; do
@@ -260,6 +261,7 @@ jobs:
           window open
           check_window open
           both reply
+          window status | grep -F '(4/32 probes used)'
           udp directed 192.0.2.3 quiet
           window close
           check_window closed
@@ -268,7 +270,9 @@ jobs:
           window open
           check_window open
           both reply
-          sleep 61
+          sleep 20
+          window status | grep -F '(4/32 probes used)'
+          sleep 41
           check_window closed
           both quiet
           udp directed 192.0.2.2 quiet
@@ -278,6 +282,26 @@ jobs:
           web 192.0.2.2
           echo "Manual close, 60s expiry and published endpoint checks passed"
           check_scope
+          # A planned service restart inside this lab container must revoke
+          # the active window and leave the discovery process untouched.
+          clientpid=$(exec_lab systemctl show uos-discovery-client -p MainPID --value)
+          window open
+          both reply
+          exec_lab systemctl restart uos-discovery-forwarder
+          for attempt in {1..15}; do
+            [[ "$(window status)" == closed ]] && break
+            sleep .2
+          done
+          check_window closed
+          both quiet
+          test "$clientpid" = "$(exec_lab systemctl show uos-discovery-client -p MainPID --value)"
+          window open
+          both reply
+          window status | grep -F '(4/32 probes used)'
+          window close
+          check_window closed
+          exec_lab systemctl is-system-running --quiet
+          echo "A deliberate forwarder restart closed the window and a fresh one worked"
       - name: Stop the isolated lab
         if: always()
         run: |
