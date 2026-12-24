@@ -34,7 +34,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: out
-          key: kernel44-${{ matrix.flavour }}-${{ matrix.flavour == 'upstream' && '895c0eed289ee26c23' || 'vmnet-cg1-03' }}
+          key: kernel44-${{ matrix.flavour }}-${{ matrix.flavour == 'upstream' && '895c0eed289ee26c23' || 'vmnet-cg1-04' }}
       - name: Restore the checksum-pinned vendor archive
         if: matrix.flavour == 'geminilake' && steps.kernel.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
@@ -158,6 +158,8 @@ jobs:
               cat "$out/controllers.txt"
               sed -i -E '/CONFIG_(CGROUP|CFS_|MEMCG|BLK_CGROUP|BLK_DEV_THROTTLING)/d' "$seed"
               cat "$out/controllers.txt" >> "$seed"
+              # Match the Intel-only CPU set in the actual Gemini Lake config.
+              grep -E 'CONFIG_(PROCESSOR_SELECT|CPU_SUP_|X86_MCE(=|_INTEL|_AMD))' synoconfigs/geminilake >> "$seed"
               # Run the two published vendor code paths on virtual hardware.
               # Their Kconfig entries are nested under the physical NAS menu,
               # which also pulls in drivers unavailable in the source archive.
@@ -214,7 +216,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: out
-          key: kernel44-${{ matrix.flavour }}-${{ matrix.flavour == 'upstream' && '895c0eed289ee26c23' || 'vmnet-cg1-03' }}
+          key: kernel44-${{ matrix.flavour }}-${{ matrix.flavour == 'upstream' && '895c0eed289ee26c23' || 'vmnet-cg1-04' }}
       - name: Preserve kernel provenance and the effective configuration
         if: always() && hashFiles('out/*.config') != ''
         uses: actions/upload-artifact@v4
