@@ -592,7 +592,7 @@ jobs:
               window open
               exec_lab perl -MIO::Socket::INET -e '
                 my $s=IO::Socket::INET->new(Proto=>"udp",LocalAddr=>"172.18.0.2",Broadcast=>1) or die $!;
-                $s->send(pack("N",0x01000000),0,Socket::sockaddr_in(10001,Socket::inet_aton("255.255.255.255"))) or die $!;
+                $s->send(pack("N",0x01000000),0,Socket::pack_sockaddr_in(10001,Socket::inet_aton("255.255.255.255"))) or die $!;
                 sleep 1;'
               window status | grep -F '(1/32 probes used)'
               echo 'SCOPE other program still consumes one probe through Docker'
