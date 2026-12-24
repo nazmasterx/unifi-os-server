@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        flavour: [upstream]
+        flavour: [geminilake, upstream]
     env:
       FLAVOUR: ${{ matrix.flavour }}
       CPU: x86_64
@@ -34,7 +34,26 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: out
-          key: kernel44-${{ matrix.flavour }}-895c0eed289ee26c23
+          key: kernel44-${{ matrix.flavour }}-${{ matrix.flavour == 'upstream' && '895c0eed289ee26c23' || 'vmnet-cg1-02' }}
+      - name: Restore the checksum-pinned vendor archive
+        if: matrix.flavour == 'geminilake' && steps.kernel.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        id: sources
+        with:
+          path: source.txz
+          key: gpl-90080-geminilake-b95d1e340b6f135f
+      - name: Fetch the Gemini Lake archive for the VM
+        if: matrix.flavour == 'geminilake' && steps.kernel.outputs.cache-hit != 'true' && steps.sources.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl --proto '=https' -fSL --retry 2 --connect-timeout 20 --max-time 500 -o source.txz 'https://global.synologydownload.com/download/ToolChain/Synology%20NAS%20GPL%20Source/7.4-90080/geminilake/linux-4.4.x.txz'
+          echo "b95d1e340b6f135fbbde7044cc93b84b1cd6e55b648954d1c3007cfd97a5cddc  source.txz" | sha256sum -c -
+      - name: Cache the verified source for hardware configuration retries
+        if: matrix.flavour == 'geminilake' && steps.kernel.outputs.cache-hit != 'true' && steps.sources.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: source.txz
+          key: gpl-90080-geminilake-b95d1e340b6f135f
       - name: Build the virtual hardware kernel from the pinned source
         if: steps.kernel.outputs.cache-hit != 'true'
         run: |
@@ -46,10 +65,12 @@ jobs:
             url=https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.4.302.tar.xz
             sha=35017bb40b604e0b577fc2b87e727632b46608a2ba3a4f5858b9177f58f376b3
           fi
+          if [[ ! -s source.txz ]]; then
           for attempt in 1 2 3; do
             if curl --fail --location --proto '=https' --silent --show-error --connect-timeout 15 --max-time 420 --speed-time 60 --speed-limit 1024 -C - -o source.txz --write-out 'Transferred %{size_download} bytes from HTTP %{http_code} in %{time_total}s\n' "$url"; then break; fi
             sleep 3
           done
+          fi
           echo "$sha  source.txz" | sha256sum -c -
           echo "$url $sha" > out/source.txt
           mkdir src
@@ -129,15 +150,19 @@ jobs:
           on CGROUP_PERF NET_SCHED UNIX_DIAG HOTPLUG_CPU SMP
           off IPIP IPV6_TUNNEL LOCALVERSION_AUTO
           if [[ "$FLAVOUR" == geminilake ]]; then
-              # Start with the actual hardware profile. Build devices used at boot into the VM kernel.
-              # Preserve the vendor's controller choices rather than assuming identical limits.
-              sed -i -E '/CONFIG_(CGROUP_PIDS|CFS_BANDWIDTH|BLK_DEV_THROTTLING|MEMCG_KMEM)(=| )/d' "$seed"
-              sed -i -E '/CONFIG_(MODULES|SCSI|ATA|MD|USB_SUPPORT|ETHERNET)(=| )/d' "$seed"
-              on MODULES
-              off MODULE_SIG SYSTEM_TRUSTED_KEYRING DEBUG_INFO
-              printf 'CONFIG_LOCALVERSION=""\nCONFIG_SYSTEM_TRUSTED_KEYS=""\n' >> "$seed"
-              cat synoconfigs/geminilake "$seed" > .config
-              "${build[@]}" olddefconfig
+              # The hardware profile needs proprietary objects that aren't in
+              # the published tree. Use the GPL sources with a VM device set.
+              # Preserve the real controller selections, including disabled limits.
+              grep -iE 'hydrogen|syno.*(kmod|vendor)' crypto/Makefile crypto/hydrogen/Makefile synoconfigs/geminilake || true
+              grep -E 'CONFIG_(SYNO.*(CGROUP|CONNTRACK|IPTABLE|MEMCG|DOCKER)|CGROUP|CFS_|MEMCG|BLK_CGROUP|BLK_DEV_THROTTLING)' synoconfigs/geminilake > "$out/controllers.txt"
+              cat "$out/controllers.txt"
+              sed -i -E '/CONFIG_(CGROUP|CFS_|MEMCG|BLK_CGROUP|BLK_DEV_THROTTLING)/d' "$seed"
+              cat "$out/controllers.txt" >> "$seed"
+              off CRYPTO_HYDROGEN
+              KCONFIG_ALLCONFIG="$seed" "${build[@]}" alldefconfig
+              grep '^CONFIG_SYNO' .config | head -30 || true
+              grep -E 'CONFIG_(SYNO.*(CGROUP|CONNTRACK|IPTABLE|MEMCG|DOCKER)|CGROUP|CFS_|MEMCG|BLK_CGROUP|BLK_DEV_THROTTLING)' .config > "$out/resolved.txt"
+              diff -u "$out/controllers.txt" "$out/resolved.txt" || true
           else
               KCONFIG_ALLCONFIG="$seed" "${build[@]}" alldefconfig
           fi
@@ -158,7 +183,7 @@ jobs:
           fi
 
           "$compiler" --version | sed -n '1p'
-          if ! "${build[@]}" -j"${JOBS:-$(nproc)}" KCFLAGS="-fno-pie -Wno-error" bzImage >build.log 2>&1; then
+          if ! "${build[@]}" -k -j"${JOBS:-$(nproc)}" KCFLAGS="-fno-pie -Wno-error" bzImage >build.log 2>&1; then
               grep -iE 'error[: ]|fatal|undefined reference|no rule|cannot find|not found' build.log | head -55 || true
               tail -40 build.log
               exit 1
@@ -166,7 +191,7 @@ jobs:
           cat include/config/kernel.release
           sha256sum .config arch/x86/boot/bzImage
           KERNEL
-          bash lab-kernel.sh
+          bash lab-kernel.sh || { if [[ -f .config ]]; then cp .config "$out/guest.config"; fi; exit 1; }
           cp arch/x86/boot/bzImage "$out/"
           cp .config "$out/guest.config"
           (cd "$out" && sha256sum bzImage guest.config > SHA256SUMS)
@@ -175,8 +200,9 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: out
-          key: kernel44-${{ matrix.flavour }}-895c0eed289ee26c23
+          key: kernel44-${{ matrix.flavour }}-${{ matrix.flavour == 'upstream' && '895c0eed289ee26c23' || 'vmnet-cg1-02' }}
       - name: Preserve kernel provenance and the effective configuration
+        if: always() && hashFiles('out/*.config') != ''
         uses: actions/upload-artifact@v4
         with:
           name: kernel-configuration-${{ matrix.flavour }}
@@ -254,19 +280,16 @@ jobs:
           mkdir -p rootfs
           guest=$PWD/rootfs
           # Use userspace that still supports the legacy cgroup hierarchy.
-          docker build --pull -t lab/guest:local - <<'DOCKER'
-          FROM debian:bullseye-slim
-          ENV DEBIAN_FRONTEND=noninteractive
-          RUN echo "deb http://deb.debian.org/debian bullseye main" > /etc/apt/sources.list && rm -f /etc/apt/sources.list.d/*.sources && \
-              (apt-get update -o APT::Update::Error-Mode=any || (echo "deb http://archive.debian.org/debian bullseye main" > /etc/apt/sources.list && apt-get update -o APT::Update::Error-Mode=any)) && \
-              apt-get install -y --no-install-recommends systemd-sysv dbus iproute2 iptables kmod python3 curl procps util-linux conntrack e2fsprogs ca-certificates && \
-              update-alternatives --set iptables /usr/sbin/iptables-legacy && \
-              update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy && \
-              apt-get clean && rm -rf /var/lib/apt/lists/*
-          DOCKER
-          ref=$(docker create lab/guest:local)
-          trap 'docker rm -v "$ref" >/dev/null' EXIT
-          docker export "$ref" | sudo tar --numeric-owner -xf - -C "$guest"
+          sudo apt-get install -y -qq --no-install-recommends debootstrap debian-archive-keyring
+          sudo debootstrap --arch=amd64 --variant=minbase --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
+            --include=systemd-sysv,dbus,iproute2,iptables,kmod,python3,curl,procps,util-linux,conntrack,e2fsprogs,ca-certificates,diffutils,iputils-ping \
+            bullseye "$guest" https://deb.debian.org/debian >bootstrap.log 2>&1 || { tail -35 bootstrap.log; sudo tail -20 "$guest/debootstrap/debootstrap.log" || true; exit 1; }
+          tail -n 3 bootstrap.log
+          sudo chroot "$guest" update-alternatives --set iptables /usr/sbin/iptables-legacy
+          sudo chroot "$guest" update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy
+          sudo chroot "$guest" systemctl --version
+          sudo rm -f "$guest/etc/resolv.conf"
+          printf 'nameserver 127.0.0.1\n' | sudo tee "$guest/etc/resolv.conf"
           sudo install -d "$guest/lab" "$guest/usr/local/lib/docker/cli-plugins" "$guest/etc/systemd/system/multi-user.target.wants"
           sudo install -m 755 "$lab"/docker/* "$guest/usr/local/bin/"
           sudo install -m 755 "$lab/config/cli-plugins/docker-compose" "$guest/usr/local/lib/docker/cli-plugins/"
