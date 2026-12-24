@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        flavour: [geminilake]
+        flavour: [upstream]
     env:
       FLAVOUR: ${{ matrix.flavour }}
       CPU: x86_64
@@ -277,7 +277,7 @@ jobs:
         run: |
           set -euo pipefail
           lab="$RUNNER_TEMP/udp24"
-          mkdir -p rootfs
+          sudo install -d -o root -g root -m 0755 rootfs
           guest=$PWD/rootfs
           # Use userspace that still supports the legacy cgroup hierarchy.
           sudo apt-get install -y -qq --no-install-recommends debootstrap debian-archive-keyring
