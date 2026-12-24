@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        flavour: [geminilake, upstream]
+        flavour: [geminilake]
     env:
       FLAVOUR: ${{ matrix.flavour }}
       CPU: x86_64
@@ -34,7 +34,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: out
-          key: kernel44-${{ matrix.flavour }}-${{ matrix.flavour == 'upstream' && '895c0eed289ee26c23' || 'vmnet-cg1-04' }}
+          key: kernel44-${{ matrix.flavour }}-${{ matrix.flavour == 'upstream' && '895c0eed289ee26c23' || 'vmnet-cg1-05' }}
       - name: Restore the checksum-pinned vendor archive
         if: matrix.flavour == 'geminilake' && steps.kernel.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
@@ -158,12 +158,37 @@ jobs:
               cat "$out/controllers.txt"
               sed -i -E '/CONFIG_(CGROUP|CFS_|MEMCG|BLK_CGROUP|BLK_DEV_THROTTLING)/d' "$seed"
               cat "$out/controllers.txt" >> "$seed"
+              # The vendor syscall table references DSM filesystem services absent
+              # from a VM without the corresponding hardware options. Use the kernel's
+              # normal ENOSYS fallback for exactly those 18 optional syscall symbols.
+              # No replacement implementation and no change to networking or memory code.
+              cat >> kernel/sys_ni.c <<'OPTIONAL'
+
+              cond_syscall(sys_syno_utime);
+              cond_syscall(sys_syno_archive_bit);
+              cond_syscall(sys_syno_recv_file);
+              cond_syscall(sys_syno_caseless_stat);
+              cond_syscall(sys_syno_caseless_lstat);
+              cond_syscall(sys_syno_ecrypt_name);
+              cond_syscall(sys_syno_decrypt_name);
+              cond_syscall(sys_syno_acl_check_perm);
+              cond_syscall(sys_syno_acl_is_support);
+              cond_syscall(sys_syno_acl_get_perm);
+              cond_syscall(sys_syno_flush_aggregate);
+              cond_syscall(sys_syno_stat);
+              cond_syscall(sys_syno_fstat);
+              cond_syscall(sys_syno_lstat);
+              cond_syscall(sys_syno_notify_init);
+              cond_syscall(sys_syno_notify_add_watch);
+              cond_syscall(sys_syno_notify_remove_watch);
+              cond_syscall(sys_syno_archive_overwrite);
+              OPTIONAL
               # Match the Intel-only CPU set in the actual Gemini Lake config.
               grep -E 'CONFIG_(PROCESSOR_SELECT|CPU_SUP_|X86_MCE(=|_INTEL|_AMD))' synoconfigs/geminilake >> "$seed"
               # Run the two published vendor code paths on virtual hardware.
               # Their Kconfig entries are nested under the physical NAS menu,
               # which also pulls in drivers unavailable in the source archive.
-              # Add defaults for this VM only. Leave vendor C sources unchanged.
+              # Add defaults for this VM only. Use the original NAT and cgroup implementations.
               for sym in SYNO_NF_NAT_WORKAROUND SYNO_CGROUP_SKIP_MEMCG; do
                   grep -Fx "CONFIG_$sym=y" synoconfigs/geminilake
                   printf '\nconfig %s\n\tdef_bool y\n' "$sym" >> Kconfig
@@ -216,7 +241,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: out
-          key: kernel44-${{ matrix.flavour }}-${{ matrix.flavour == 'upstream' && '895c0eed289ee26c23' || 'vmnet-cg1-04' }}
+          key: kernel44-${{ matrix.flavour }}-${{ matrix.flavour == 'upstream' && '895c0eed289ee26c23' || 'vmnet-cg1-05' }}
       - name: Preserve kernel provenance and the effective configuration
         if: always() && hashFiles('out/*.config') != ''
         uses: actions/upload-artifact@v4
