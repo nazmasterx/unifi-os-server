@@ -126,8 +126,8 @@ as pending adoption.
 Device announcements continue to be forwarded at all times.
 
 The forwarder requires a local UOSSERVER reply containing an IPv4 field
-and an HTTPS port. On 6.0.24, if Core tries to reach its local discovery
-client via `host.docker.internal:11002` and it only answers on loopback,
+and an HTTPS port. For restricted discovery alone on 6.0.24, if Core
+tries to reach its local discovery client via `host.docker.internal:11002` and it only answers on loopback,
 one workaround is to replace the `host.docker.internal:host-gateway` entry
 under `extra_hosts` with `host.docker.internal:127.0.0.1`. This affects every
 process in the container. Check other uses of that name first.
@@ -180,6 +180,22 @@ This can only work if the host proxy can already send replies to the LAN.
 It cannot repair a failed host send or recover a hidden client IP. Remove
 the option and recreate the container to disable the feature. The Site
 Manager override below is independent.
+
+#### How shared discovery reaches the local client
+
+Keep the default Compose host aliases. On supported versions, enabling
+shared discovery lets Core reach the discovery client in the same
+container at `http://127.0.0.1:11002`. This connection stays local for
+the life of the service, including when the shared window is closed.
+Only Core’s standard Docker discovery URL changes. The image checks
+the local client before applying it, preserves custom URLs and keeps
+the original configuration if the check fails. If Core fails before
+reporting readiness, its next start uses the original configuration
+for that boot.
+
+Shared discovery does not enable the Site Manager override or change
+the HTTPS port. If you separately enable that override, Core uses its
+adapter instead.
 
 #### How shared discovery handles the console’s own broadcasts
 

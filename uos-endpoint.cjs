@@ -22,6 +22,17 @@ function endpoint(env) {
     return {ip, port:Number(port)};
 }
 
+// Core and its discovery client share a network namespace. Only the stock
+// Docker aliases need adjusting. Leave custom URLs and HTTPS settings alone.
+function localDiscovery(original) {
+    const current = original?.discovery?.discoveryClientUrl;
+    check(typeof current === 'string' &&
+        /^http:\/\/host\.(docker|containers)\.internal:11002\/?$/.test(current));
+    const cfg = structuredClone(original);
+    cfg.discovery.discoveryClientUrl = 'http://' + loop + ':' + discoveryPort;
+    return cfg;
+}
+
 function configure(original, port) {
     const cfg = structuredClone(original);
     const url = new URL(cfg.discovery.discoveryClientUrl);
@@ -107,13 +118,21 @@ function adapter(source, advertised, upstream = discoveryPort) {
     });
 }
 
+async function readyLocal() {
+    await checkReady(discoveryPort, records => records.length > 0);
+}
+
 async function ready(ip) {
+    await checkReady(localPort, records => records.some(x => x.address === ip));
+}
+
+async function checkReady(port, accept) {
     // A cold boot may start both discovery services at the same time.
     for (let i = 0; i < 10; i++) {
         try {
-            const res = await fetch('http://' + loop + ':' + localPort + '/interfaces',
+            const res = await fetch('http://' + loop + ':' + port + '/interfaces',
                 {redirect:'error', signal:AbortSignal.timeout(750)});
-            check(res.ok && addresses(await res.json()).some(x => x.address === ip));
+            check(res.ok && accept(addresses(await res.json())));
             return;
         } catch {
             await delay(250);
@@ -131,13 +150,19 @@ async function main(mode) {
         adapter(records[0].address, ip).listen(localPort, loop);
         return;
     }
+    if (mode === 'configure-discovery') {
+        const cfg = localDiscovery(JSON.parse(process.env.NODE_CONFIG));
+        await readyLocal();
+        process.stdout.write(JSON.stringify(cfg));
+        return;
+    }
     check(mode === 'configure');
     const cfg = configure(JSON.parse(process.env.NODE_CONFIG), port);
     await ready(ip);
     process.stdout.write(JSON.stringify(cfg));
 }
 
-module.exports = {endpoint, configure, amend, adapter};
+module.exports = {endpoint, configure, localDiscovery, amend, adapter};
 if (require.main === module) main(process.argv[2]).catch(() => {
     // NODE_CONFIG can contain private values. Never log parser exceptions.
     console.error('Bridge endpoint unavailable or configuration incompatible');

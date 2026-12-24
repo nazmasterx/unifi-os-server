@@ -38,6 +38,9 @@ class LoopLaunch(unittest.TestCase):
             (self.bin / tool).symlink_to(shutil.which(tool))
         self.stub(self.bin / "dpkg-query", 'echo "$PACKAGE"')
         self.stub(root / "usr/local/sbin/uos-discovery-proxy", '[[ "$*" == status && "$PROXY" == ok ]]')
+        self.core_request = root / "core-request"
+        report = root / "usr/local/sbin/uos-lan-report"
+        report.write_text('printf "%s" "$*" > core-request\n')
         self.client = root / "usr/bin/uos-discovery-client"
         self.stub(self.client, "exit 99")
         self.lib = root / "usr/local/lib/uos-discovery-loop.so"
@@ -79,7 +82,14 @@ fi""")
                                  "[Service]\nPassEnvironment=UOS_DISCOVERY_PROXY_WINDOW\nExecStart=\n"
                                  f"ExecStart={self.root / loader} --preload {self.lib} {self.client}\n")
                 self.assertEqual(list(self.root.rglob("*.conf")), [self.dropin])
+                self.assertEqual(self.core_request.read_text(), "--configure-discovery")
+                self.core_request.unlink()
                 self.dropin.unlink()
+
+    def test_explicit_cloud_settings_keep_the_separate_cloud_path(self):
+        self.launch(UOS_CLOUD_REPORT_OVERRIDE="true")
+        self.assertTrue(self.dropin.exists())
+        self.assertFalse(self.core_request.exists())
 
     def test_disabled_or_unsupported(self):
         for settings in (dict(UOS_DISCOVERY_PROXY_WINDOW=None), dict(UOS_DISCOVERY_PROXY_WINDOW=""),
@@ -91,6 +101,7 @@ fi""")
             with self.subTest(settings=settings):
                 self.launch(**settings)
                 self.assertFalse(self.dropin.exists())
+                self.assertFalse(self.core_request.exists())
         self.lib.unlink()
         self.launch()
         self.assertFalse(self.dropin.exists())

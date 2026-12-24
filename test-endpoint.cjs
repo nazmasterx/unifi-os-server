@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const {once} = require('node:events');
-const {configure, amend, adapter, endpoint} = require('./uos-endpoint.cjs');
+const {configure, localDiscovery, amend, adapter, endpoint} = require('./uos-endpoint.cjs');
 
 const lan = '192.0.2.1', source = '198.51.100.7', loop = '127.0.0.1';
 const original = {
@@ -22,6 +22,25 @@ for (const port of [11443,10443,443]) {
         assert.deepEqual(input, original);
     });
 }
+test('local discovery changes only the stock internal URL', () => {
+    for (const host of ['host.docker.internal', 'host.containers.internal']) {
+        for (const suffix of ['', '/']) {
+            const input = structuredClone(original);
+            input.discovery.discoveryClientUrl = 'http://' + host + ':11002' + suffix;
+            const result = localDiscovery(input);
+            assert.deepEqual(result, {...original, discovery:{...original.discovery,
+                discoveryClientUrl:'http://127.0.0.1:11002'}});
+            assert.notEqual(input.discovery.discoveryClientUrl,result.discovery.discoveryClientUrl);
+        }
+    }
+});
+test('reject nonstandard local discovery targets', () => {
+    for (const url of [null, {}, 'http://127.0.0.1:11002', 'http://custom:11002',
+        'https://host.docker.internal:11002', 'http://host.docker.internal:11012',
+        'http://user@host.docker.internal:11002', 'http://host.docker.internal:11002/other',
+        'http://host.docker.internal:11002/?custom', 'http://host.docker.internal:11002/#custom'])
+        assert.throws(()=>localDiscovery({discovery:{discoveryClientUrl:url}}));
+});
 test('validate endpoint and default port', () => {
     assert.deepEqual(endpoint({UOS_MANAGEMENT_IP:lan}), {ip:lan,port:11443});
     for (const ip of [loop,'0.0.0.0','224.0.0.1','::1',undefined])

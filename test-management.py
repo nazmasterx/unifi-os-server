@@ -460,10 +460,13 @@ class Report(unittest.TestCase):
         self.dropin = self.base / "unifi-core.service.d/99-uos-lan-report.conf"
         node = shutil.which("node24") or shutil.which("node")
         src = (ROOT / "uos-lan-report.sh").read_text()
-        # Only stub the network readiness check. The HTTP tests below
-        # exercise the real adapter on ephemeral loopback ports.
+        # Stub only network readiness. The HTTP tests exercise the real
+        # adapter on ephemeral loopback ports.
         adapter = self.base / "endpoint.cjs"
-        adapter.write_text((ROOT / "uos-endpoint.cjs").read_text().replace("await ready(ip);", ""))
+        source = (ROOT / "uos-endpoint.cjs").read_text()
+        source = source.replace("await ready(ip);", 'if (process.env.UOS_TEST_FAIL_CLOUD) throw Error();')
+        source = source.replace("await readyLocal();", 'if (process.env.UOS_TEST_FAIL_LOCAL) throw Error();')
+        adapter.write_text(source)
         src = src.replace("/usr/local/sbin/uos-endpoint.cjs", str(adapter))
         for path in ["/usr/share/unifi-core/app", "/usr/lib/systemd/system",
                      "/etc/systemd/system", "/run/systemd/system", "/run"]:
@@ -477,16 +480,72 @@ class Report(unittest.TestCase):
 
     config = '{"discovery":{"discoveryClientUrl":"http://host.docker.internal:11002"},"keep":true}'
 
-    def launch(self, **settings):
-        result = self.invoke("--launch", "printenv", "NODE_CONFIG", **settings)
+    def launch(self, mode="--launch", **settings):
+        result = self.invoke(mode, "printenv", "NODE_CONFIG", **settings)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
+
+    def test_local_discovery_uses_stock_core_without_cloud_adapter(self):
+        result = self.invoke("--configure-discovery")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        unit = self.dropin.read_text()
+        self.assertIn("--launch-discovery ", unit)
+        self.assertIn("--expose-gc $UNIFI_CORE_HEAP_OPTS " + str(self.stock), unit)
+        self.assertIn("ExecStartPost=-/bin/rm -f " + str(self.base / "uos-lan-report/pending"), unit)
+        self.assertNotIn("uos-endpoint", unit)
+        self.assertFalse((self.base / "uos-endpoint.service").exists())
+        # The URL is the entire change, even with a non-default published HTTPS port.
+        for url, ports in [
+            ("http://host.docker.internal:11002", {}),
+            ("http://host.containers.internal:11002/", {"ports": {"https": 443, "other": 9443}}),
+        ]:
+            with self.subTest(url=url):
+                data = {"discovery": {"discoveryClientUrl": url, "active": True},
+                        "keep": {"items": ["a", "b"]}, **ports}
+                actual = self.launch("--launch-discovery", NODE_CONFIG=json.dumps(data), UOS_TEST_FAIL_CLOUD="1")
+                data["discovery"]["discoveryClientUrl"] = "http://127.0.0.1:11002"
+                self.assertEqual(json.loads(actual), data)
+                # Simulate the post-start cleanup after Core reports readiness.
+                (self.base / "uos-lan-report/pending").unlink()
+        self.assertEqual(self.stock.read_text(), self.fixture)
+
+    def test_local_discovery_failed_start_reverts_for_this_boot(self):
+        run = self.base / "uos-lan-report"
+        self.assertNotEqual(self.launch("--launch-discovery"), self.config)
+        self.assertTrue((run / "pending").exists())
+        self.assertEqual(self.launch("--launch-discovery"), self.config)
+        self.assertTrue((run / "stock").exists())
+        (run / "pending").unlink(missing_ok=True)
+        self.assertEqual(self.launch("--launch-discovery"), self.config)
+
+    def test_local_discovery_unavailable_keeps_original_settings(self):
+        self.assertEqual(self.launch("--launch-discovery", UOS_TEST_FAIL_LOCAL="1"), self.config)
+        self.assertFalse((self.base / "uos-lan-report/pending").exists())
+        self.assertTrue((self.base / "uos-lan-report/stock").exists())
+
+    def test_local_discovery_preserves_unrecognised_config(self):
+        urls = ["http://custom.test:11002", "http://localhost:11002", "http://127.0.0.1:11002",
+                "https://host.docker.internal:11002", "http://host.docker.internal:11012",
+                "http://host.docker.internal:11002/path", "http://host.docker.internal:11002?q=x",
+                "http://host.docker.internal:11002#fragment", "http://user@host.docker.internal:11002",
+                "http://host.docker.internal.example:11002", None, ["http://host.docker.internal:11002"]]
+        configs = ["{broken", "{}", "null", '{"discovery":{}}']
+        configs.extend(json.dumps({"discovery": {"discoveryClientUrl": url}, "keep": "private-fixture"})
+                       for url in urls)
+        for config in configs:
+            with self.subTest(config=config):
+                result = self.invoke("--launch-discovery", "printenv", "NODE_CONFIG", NODE_CONFIG=config)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, config + "\n")
+                self.assertNotIn("private-fixture", result.stderr)
+                self.assertFalse((self.base / "uos-lan-report/pending").exists())
+                (self.base / "uos-lan-report/stock").unlink(missing_ok=True)
 
     def test_override_and_failed_start(self):
         self.assertEqual(self.invoke("--configure").returncode, 0)
         self.assertIn("User=uos-endpoint", (self.base / "uos-endpoint.service").read_text())
         self.assertIn("--expose-gc $UNIFI_CORE_HEAP_OPTS " + str(self.stock), self.dropin.read_text())
-        config = json.loads(self.launch())
+        config = json.loads(self.launch(UOS_TEST_FAIL_LOCAL="1"))
         self.assertEqual(config["ports"]["https"], 10443)
         self.assertEqual(config["discovery"]["discoveryClientUrl"], "http://127.0.0.1:11012")
         self.assertTrue(config["keep"])
@@ -497,17 +556,19 @@ class Report(unittest.TestCase):
 
     def test_custom_unit(self):
         self.unit.write_text("[Service]\nType=simple\nExecStart=/custom\n")
-        self.assertNotEqual(self.invoke("--configure").returncode, 0)
-        self.assertFalse(self.dropin.exists())
+        for mode in ("--configure", "--configure-discovery"):
+            self.assertNotEqual(self.invoke(mode).returncode, 0)
+            self.assertFalse(self.dropin.exists())
 
     def test_existing_launch_override_is_respected(self):
         custom = self.dropin.with_name("50-local.conf")
         custom.parent.mkdir()
         contents = "[Service]\nExecStart=\nExecStart=/opt/local/start-core\n"
         custom.write_text(contents)
-        self.assertNotEqual(self.invoke("--configure").returncode, 0)
-        self.assertFalse(self.dropin.exists())
-        self.assertEqual(custom.read_text(), contents)
+        for mode in ("--configure", "--configure-discovery"):
+            self.assertNotEqual(self.invoke(mode).returncode, 0)
+            self.assertFalse(self.dropin.exists())
+            self.assertEqual(custom.read_text(), contents)
 
     def test_changed_layout_and_reconfiguration(self):
         self.stock.write_text("// different Core implementation")

@@ -369,7 +369,15 @@ UNIT
 }
 if [[ "$APP_MODEL" == UOSSERVER && "$APP_VERSION" == 6.0.24 &&
       "${UOS_DISCOVERY_PROXY_WINDOW:-}" == true ]]; then
-    configure_discovery_loop || echo "Keeping the original UniFi discovery launch" >&2
+    if configure_discovery_loop; then
+        # The optional cloud adapter below provides its own Core endpoint.
+        if [[ "${UOS_CLOUD_REPORT_OVERRIDE:-}" != true ]]; then
+            /bin/sh /usr/local/sbin/uos-lan-report --configure-discovery ||
+                echo "Keeping the original Core discovery endpoint" >&2
+        fi
+    else
+        echo "Keeping the original UniFi discovery launch" >&2
+    fi
 fi
 
 # Keep the experimental Site Manager override independent of UDP discovery.
