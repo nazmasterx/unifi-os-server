@@ -30,6 +30,8 @@ jobs:
           git -C candidate checkout -q --detach FETCH_HEAD
           test "$(git -C candidate rev-parse HEAD)" = "$PR"
           echo "Building $PR on $CPU"
+          perl -c candidate/uos-discovery-forwarder.pl
+          bash -n candidate/uos-entrypoint.sh
           (cd candidate && python3 test-management.py && node --test test-endpoint.cjs)
           docker build --pull --network=none --platform "linux/$ARCH" -t lab/candidate:local candidate
           test "$(docker image inspect lab/candidate:local -f '{{.Architecture}}')" = "$ARCH"
