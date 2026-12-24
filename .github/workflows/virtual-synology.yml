@@ -12,11 +12,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        hostname: [automatic, fixed]
+        profile: [standard, wait-for-broker]
     runs-on: ubuntu-24.04
     timeout-minutes: 24
     env:
-      HOST_MODE: ${{ matrix.hostname }}
+      PROFILE: ${{ matrix.profile }}
       CPU: x86_64
       BASE: ab198547154ddb38377acc3c7762997b04f48db2
       IMAGE: unifi-os-server:6.0.24-discovery-c6524a93
@@ -173,26 +173,42 @@ jobs:
           PY
           cat > configure.py <<'PY'
           import json, os, pathlib, sys
-          data, phase = sys.argv[1:]
+          phase = sys.argv[1]
           s = json.loads(pathlib.Path("template.json").read_text())["services"]["unifi-os-server"]
           assert s["container_name"] == "unifi-os-server" and s["image"] == "ghcr.io/lemker/unifi-os-server:latest"
           s["image"] = os.environ["IMAGE"] if phase in ("upgrade","recreate") else "lab/upstream:local"
-          if os.environ["HOST_MODE"] == "fixed":
-              s["hostname"] = "lab-v6"
-          s["restart"] = "no"
+          # Separate experiment on another VM. Test a startup barrier in the
+          # disposable container filesystem without changing either image or the host.
+          if os.environ["PROFILE"] == "wait-for-broker":
+              wrapper = r'''set -eu
+          cat >/usr/local/sbin/lab-wait-for-rabbit <<'WAIT'
+          #!/bin/sh
+          for n in $(seq 1 25); do
+            if timeout 10 rabbitmqctl -q await_startup >/dev/null 2>&1; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+          WAIT
+          chmod 755 /usr/local/sbin/lab-wait-for-rabbit
+          for file in /usr/lib/systemd/system/rabbitmq-server.service /usr/lib/systemd/system/rabbitmq-server.service.d/*.conf /etc/systemd/system/rabbitmq-server.service /etc/systemd/system/rabbitmq-server.service.d/*.conf; do
+            test -f "$file" || continue
+            if grep -Eq '^ExecStartPost=.+' "$file"; then
+              sed -i '/^ExecStartPost=./i ExecStartPost=/usr/local/sbin/lab-wait-for-rabbit' "$file"
+            fi
+          done
+          exec /root/uos-entrypoint.sh'''
+              s["entrypoint"] = ["/bin/bash", "-c", wrapper.replace("$", "$$")]
+          s.pop("pids_limit", None)
           s.pop("networks", None)
-          s["healthcheck"]["interval"] = "10s"
+          s["restart"] = "unless-stopped"
+          s["extra_hosts"] = {"host.docker.internal":"127.0.0.1", "host.containers.internal":"host-gateway"}
+          s["healthcheck"]["start_period"] = "180s"
           s["stop_grace_period"] = "60s"
           host = "192.0.2.203"
           s["environment"].update(TZ="Europe/London", HARDWARE_PLATFORM="synology", UOS_SYSTEM_IP=host)
-          assert len(s["volumes"]) == 8
-          for v in s["volumes"]:
-              assert v["type"] == "bind"
-              if v["target"] == "/sys/fs/cgroup":
-                  assert v["source"] == v["target"]
-                  continue
-              assert v["source"].startswith("/path/to/unifi-os-server/")
-              v["source"] = str(pathlib.Path(data) / pathlib.Path(v["source"]).name)
+          mounts = {"persistent":"/persistent", "var-log":"/var/log", "data":"/data",
+                    "srv":"/srv", "etc-rabbitmq-ssl":"/etc/rabbitmq/ssl"}
+          s["volumes"] = ["/sys/fs/cgroup:/sys/fs/cgroup:rw"] + [f"{k}:{v}" for k,v in mounts.items()]
           s["ports"] = [f"{host}:11443:443/tcp", "8080:8080/tcp", "6789:6789/tcp",
                         "3478:3478/udp", "5514:5514/udp", "10001:10002/udp"]
           if phase in ("upgrade", "recreate"):
@@ -200,7 +216,7 @@ jobs:
                                       UOS_DISCOVERY_PROXY_WINDOW="true")
           if phase == "upgrade":
               s["environment"].update(UOS_DISCOVERY_CIDRS="192.0.2.151/32", UOS_CLOUD_REPORT_OVERRIDE="true")
-          pathlib.Path("lab.json").write_text(json.dumps({"services":{"unifi-os-server":s}}))
+          pathlib.Path("lab.json").write_text(json.dumps({"services":{"unifi-os-server":s}, "volumes":{k:{} for k in mounts}}))
           PY
       - name: Boot stock, upgrade, recreate with only local discovery and roll back
         run: |
@@ -208,8 +224,7 @@ jobs:
           phase=setup
           trap 'echo "::error::Virtual lab stopped in $phase at line $LINENO"' ERR
           lab="$RUNNER_TEMP/uos-engine"
-          data="$RUNNER_TEMP/compose-data"
-          mkdir -p "$lab" "$data"
+          mkdir -p "$lab"
           sock="unix://$lab/docker.sock"
           # All test traffic stays on an internal switch with no physical uplink.
           sudo ip netns add uos-switch
@@ -240,7 +255,7 @@ jobs:
           engine=$!
           d() { sudo env DOCKER_CONFIG="$RUNNER_TEMP/udp24/config" DOCKER_HOST="$sock" "$bin/docker" "$@"; }
           client() { local id=$1; shift; sudo ip netns exec "uos-$id" "$@"; }
-          compose() { d compose -p bridge-test -f lab.json "$@"; }
+          compose() { d compose -p unifi-os-server -f lab.json "$@"; }
           for try in {1..45}; do
             if d info >/dev/null 2>&1; then break; fi
             if ! sudo kill -0 "$engine" 2>/dev/null; then break; fi
@@ -338,15 +353,27 @@ jobs:
           }
           printf '### Isolated Synology profile on Docker 24.0.2 and Compose 2.20.1\n\n' >> "$GITHUB_STEP_SUMMARY"
           previous=''
+          broker_failed=0
           for phase in original upgrade recreate rollback; do
             echo "::group::$phase"
-            python3 configure.py "$data" "$phase"
+            python3 configure.py "$phase"
             compose up -d --pull never --force-recreate
             cid=$(d inspect -f '{{.Id}}' "$server")
             test "$cid" != "$previous"
             previous=$cid
+            mounts=$(d inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name .Destination}}{{end}}{{end}}' "$server" | sort)
+            test "$(echo "$mounts" | wc -l)" = 5
+            if [[ "$phase" == original ]]; then stored_mounts=$mounts; fi
+            test "$mounts" = "$stored_mounts"
+            d inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{println .Destination}}{{end}}{{end}}' "$server" | grep -Fx /sys/fs/cgroup
+            echo "$mounts"
             started=$SECONDS
-            next_report=38
+            next_report=75
+            echo "Profile $PROFILE"
+            if [[ "$phase" == original ]]; then
+              sleep 5
+              exec_lab sh -c 'systemctl cat rabbitmq-server' | grep -E "^# /|^Type=|^ExecStart|^Restart=|^Timeout" | cut -d " " -f 1 || true
+            fi
             report_health() {
               d inspect -f 'Docker {{.State.Status}} health={{.State.Health.Status}} exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}' "$server" || true
               exec_lab systemctl is-system-running || true
@@ -371,7 +398,7 @@ jobs:
             }
             until exec_lab sh -ec '
               systemctl is-system-running --quiet
-              for svc in unifi-core unifi uos-discovery-client uos-discovery-forwarder postgresql@14-main rabbitmq-server ulp-go; do
+              for svc in unifi-core unifi uos-discovery-client uos-discovery-forwarder postgresql@14-main ulp-go; do
                 systemctl is-active --quiet "$svc"
               done
               test "$(curl -fsS -w "%{http_code}" --max-time 3 -o /dev/null http://127.0.0.1/api/ping)" = 204
@@ -391,14 +418,18 @@ jobs:
             elapsed=$((SECONDS-started))
             web 152
             exec_lab systemctl show rabbitmq-server -p Type -p NRestarts -p ActiveState -p SubState
-            exec_lab ss -lnt | grep -E ":(5671|5672|25672) " | cut -c1-100
-            if exec_lab timeout 18 runuser -u rabbitmq -- rabbitmq-diagnostics -q ping >/dev/null 2>&1; then
-              echo "RabbitMQ CLI ping passed"
-            else
-              echo "RabbitMQ CLI did not reach the default node by name. Checking listeners and service status."
+            broker=pass
+            if ! exec_lab systemctl is-active --quiet rabbitmq-server ||
+               ! timeout 25 sudo env DOCKER_HOST="$sock" "$bin/docker" exec "$server" rabbitmqctl -q await_startup >/dev/null 2>&1 ||
+               ! exec_lab ss -lnt | grep -E ":(5671|5672) "; then
               report_health
+              broker=fail
+              broker_failed=1
+              echo "::error::RabbitMQ failed in $phase. Continue independent UDP and rollback checks before failing this job."
             fi
-            echo "$phase healthy after ${elapsed}s"
+            echo "$phase RabbitMQ startup and AMQP listener $broker"
+            restarts=$(exec_lab systemctl show rabbitmq-server -p NRestarts --value)
+            echo "$phase API and HTTPS ready after ${elapsed}s"
             test -z "$(sudo ip -n uos-server route show default)"
             exec_lab sh -ec '
               systemctl list-units --no-legend "postgresql*" | awk "{print \$1,\$2,\$3,\$4}"
@@ -443,6 +474,7 @@ jobs:
                 test "$(d inspect -f '{{.Image}}' "$server")" = "$EXPECTED"
                 exec_lab systemctl is-active --quiet uos-endpoint
                 check_config 11443
+                exec_lab curl -fsS --max-time 4 http://127.0.0.1:11012/interfaces | grep -Fq 192.0.2.203
                 check_window closed
                 exec_lab touch /run/uos-discovery-window
                 udp 151 directed reply > "$lab/direct"
@@ -479,14 +511,21 @@ jobs:
                 ;;
             esac
             exec_lab systemctl is-system-running --quiet
-            exec_lab systemctl is-active --quiet rabbitmq-server
+            if ! exec_lab systemctl is-active --quiet rabbitmq-server || [[ "$(exec_lab systemctl show rabbitmq-server -p NRestarts --value)" != "$restarts" ]]; then
+              broker=fail
+              broker_failed=1
+              echo "::error::RabbitMQ is unstable in $phase"
+            fi
+            test "$(d inspect -f '{{.RestartCount}}' "$server")" = 0
             web 151
-            echo "- $phase passed. Ready in ${elapsed}s. One container, Synology service settings, identity, certificate, inform address, UDP and HTTPS checked." >> "$GITHUB_STEP_SUMMARY"
+            echo "- $phase passed UDP and HTTPS tests. API ready in ${elapsed}s. Identity, certificate, inform address, Synology settings and five volumes checked. RabbitMQ $broker." >> "$GITHUB_STEP_SUMMARY"
             echo "::endgroup::"
           done
           compose down --timeout 60
           test -z "$(d ps -aq)"
-          echo "PASS from stock to the delivered image, cold recreation and rollback with the same seven data mounts."
+          echo "All UDP, HTTPS, identity and rollback checks finished."
+          test "$broker_failed" = 0
+          echo "PASS from stock to the delivered image, cold recreation and rollback with the same five named volumes."
       - name: Stop the isolated lab
         if: always()
         run: |
