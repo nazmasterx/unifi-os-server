@@ -352,7 +352,10 @@ jobs:
           test -z "$(ip -6 route show default 2>/dev/null || true)"
           # Linux may pre-create dormant tunnel devices even with QEMU -nic none.
           ip -o link show
-          test -z "$(ls /sys/class/net | grep -Ev '^(lo|bond0|sit0|tunl0|ip6tnl0|gre0|gretap0|ip6gre0|ip6gretap0|erspan0|ip6erspan0)$' || true)"
+          # The bonding driver also puts a bonding_masters control file here.
+          # Check actual device names. Keep the no-uplink and no-default-route tests.
+          ls -1 /sys/class/net
+          test -z "$(ip -o link show | awk -F ': ' '{split($2,a,"@"); print a[1]}' | grep -Ev '^(lo|bond0|sit0|tunl0|ip6tnl0|gre0|gretap0|ip6gre0|ip6gretap0|erspan0|ip6erspan0)$' || true)"
           test ! -S /var/run/docker.sock
           test ! -e /sys/fs/cgroup/cgroup.controllers
           grep -q ' cgroup ' /proc/mounts
@@ -619,6 +622,10 @@ jobs:
             br="ovs_$phy"
             vs add-br "$br" -- set Interface "$br" mtu_request=9000 -- add-port "$br" "$phy"
             ip -n uos-server link set "$br" up
+            for attempt in {1..30}; do
+              if ip -n uos-server -o link show dev "$br" | grep -q 'mtu 9000'; then break; fi
+              sleep .1
+            done
             ip -n uos-server -o link show dev "$br" | grep 'mtu 9000'
             test "$(vs get Interface "$phy" ofport)" -gt 0
           done
@@ -630,6 +637,10 @@ jobs:
           nas cat /proc/net/bonding/bond0
           nas ip route get 192.0.2.151 | grep -E 'dev ovs_bond0 .*src 192.0.2.203'
           active() { nas cat /sys/class/net/bond0/bonding/active_slave; }
+          for attempt in {1..30}; do
+            if [[ -n "$(active)" ]]; then break; fi
+            sleep .1
+          done
           old=$(active)
           [[ "$old" == eth0 || "$old" == eth1 ]]
           echo "OVS ready, bond active $old, MTU 9000"
