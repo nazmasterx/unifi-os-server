@@ -9,9 +9,14 @@ permissions:
 jobs:
   lab:
     name: One bridged UniFi container on Docker 24.0.2
+    strategy:
+      fail-fast: false
+      matrix:
+        hostname: [automatic, fixed]
     runs-on: ubuntu-24.04
     timeout-minutes: 24
     env:
+      HOST_MODE: ${{ matrix.hostname }}
       CPU: x86_64
       BASE: ab198547154ddb38377acc3c7762997b04f48db2
       IMAGE: unifi-os-server:6.0.24-discovery-c6524a93
@@ -172,6 +177,8 @@ jobs:
           s = json.loads(pathlib.Path("template.json").read_text())["services"]["unifi-os-server"]
           assert s["container_name"] == "unifi-os-server" and s["image"] == "ghcr.io/lemker/unifi-os-server:latest"
           s["image"] = os.environ["IMAGE"] if phase in ("upgrade","recreate") else "lab/upstream:local"
+          if os.environ["HOST_MODE"] == "fixed":
+              s["hostname"] = "lab-v6"
           s["restart"] = "no"
           s.pop("networks", None)
           s["healthcheck"]["interval"] = "10s"
@@ -339,27 +346,65 @@ jobs:
             test "$cid" != "$previous"
             previous=$cid
             started=$SECONDS
+            next_report=38
+            report_health() {
+              d inspect -f 'Docker {{.State.Status}} health={{.State.Health.Status}} exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}' "$server" || true
+              exec_lab systemctl is-system-running || true
+              exec_lab systemctl show unifi-core unifi nginx uos-discovery-client uos-discovery-forwarder postgresql@14-main rabbitmq-server ulp-go -p Id -p ActiveState -p SubState -p LoadState || true
+              exec_lab systemctl --failed --no-pager --no-legend | awk '{print $1,$2,$3,$4}' || true
+              exec_lab systemctl list-units --no-legend 'postgresql*' | awk '{print $1,$2,$3,$4}' || true
+              exec_lab pg_lsclusters -h | awk '{print $1,$2,$3,$4}' || true
+              exec_lab curl --max-time 3 -s -o /dev/null -w 'API status %{http_code}\n' http://127.0.0.1/api/ping || true
+              web 151 || true
+              exec_lab systemctl show rabbitmq-server -p Type -p Result -p ExecMainStatus -p NRestarts -p ActiveState -p SubState || true
+              exec_lab bash -c '
+                hostname
+                getent hosts "$(hostname)"
+                ss -lnt | grep -E ":(5671|5672|4369|25672) " | awk "{print \$4}"
+                stat -c "%n %U:%G %a" /var/log/rabbitmq /etc/rabbitmq/ssl /var/lib/rabbitmq
+                journalctl -u rabbitmq-server --no-pager -n 100 -o cat | grep -Ei "failed|exit|fatal|error|denied|warning|reason|unavailable|aborted|crash|timeout|invalid|missing|failure|badarg|cannot|permission|eperm|eacces|enoent|signal|no such|notification|restart|nxdomain" | grep -Eiv "cookie|token|password|credential|BEGIN |PRIVATE KEY" | cut -c1-210 | tail -16
+                for f in /var/log/rabbitmq/*.log; do
+                  test -r "$f" || continue
+                  grep -Ei "error|fatal|permission|denied|failed|crash|cannot|eacces|enoent|nxdomain|badarg|warning" "$f" | grep -Eiv "cookie|token|password|credential|BEGIN |PRIVATE KEY" | cut -c1-210 | tail -10
+                done
+              ' || true
+            }
             until exec_lab sh -ec '
               systemctl is-system-running --quiet
               for svc in unifi-core unifi uos-discovery-client uos-discovery-forwarder postgresql@14-main rabbitmq-server ulp-go; do
                 systemctl is-active --quiet "$svc"
               done
-              curl -fsS --max-time 3 -o /dev/null http://127.0.0.1/api/ping
+              test "$(curl -fsS -w "%{http_code}" --max-time 3 -o /dev/null http://127.0.0.1/api/ping)" = 204
+              ss -lnt | grep -q ":8080 "
+              ss -lnt | grep -q ":8443 "
             ' >/dev/null 2>&1 && web 151 2>/dev/null && [[ "$(d inspect -f '{{.State.Health.Status}}' "$server")" == healthy ]]; do
-              if (( SECONDS-started > 215 )) || [[ "$(d inspect -f '{{.State.Running}}' "$server")" != true ]]; then
-                d inspect -f '{{.State.Status}} exit={{.State.ExitCode}} OOM={{.State.OOMKilled}}' "$server"
-                exec_lab systemctl show unifi-core unifi uos-discovery-client uos-discovery-forwarder postgresql@14-main rabbitmq-server ulp-go -p Id -p ActiveState -p SubState || true
-                exec_lab systemctl --failed --no-pager --no-legend | awk '{print $1,$2,$3,$4}' || true
+              if (( SECONDS-started > 135 )) || [[ "$(d inspect -f '{{.State.Running}}' "$server")" != true ]]; then
+                report_health
                 exit 1
+              fi
+              if (( SECONDS-started >= next_report )); then
+                report_health
+                next_report=$((next_report+45))
               fi
               sleep 3
             done
             elapsed=$((SECONDS-started))
             web 152
+            exec_lab systemctl show rabbitmq-server -p Type -p NRestarts -p ActiveState -p SubState
+            exec_lab ss -lnt | grep -E ":(5671|5672|25672) " | cut -c1-100
+            if exec_lab timeout 18 runuser -u rabbitmq -- rabbitmq-diagnostics -q ping >/dev/null 2>&1; then
+              echo "RabbitMQ CLI ping passed"
+            else
+              echo "RabbitMQ CLI did not reach the default node by name. Checking listeners and service status."
+              report_health
+            fi
             echo "$phase healthy after ${elapsed}s"
             test -z "$(sudo ip -n uos-server route show default)"
             exec_lab sh -ec '
+              systemctl list-units --no-legend "postgresql*" | awk "{print \$1,\$2,\$3,\$4}"
               for svc in postgresql@14-main rabbitmq-server ulp-go; do
+                systemctl show "$svc" -p Id -p ActiveState -p DropInPaths -p Type -p PIDFile
+                test -s "/etc/systemd/system/$svc.service.d/override.conf"
                 systemctl show "$svc" -p DropInPaths --value | grep -Fq "/$svc.service.d/override.conf"
               done
               test -z "$(systemctl show postgresql@14-main -p PIDFile --value)"
@@ -434,6 +479,7 @@ jobs:
                 ;;
             esac
             exec_lab systemctl is-system-running --quiet
+            exec_lab systemctl is-active --quiet rabbitmq-server
             web 151
             echo "- $phase passed. Ready in ${elapsed}s. One container, Synology service settings, identity, certificate, inform address, UDP and HTTPS checked." >> "$GITHUB_STEP_SUMMARY"
             echo "::endgroup::"
