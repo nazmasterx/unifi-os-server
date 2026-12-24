@@ -14,7 +14,8 @@ jobs:
           set -euo pipefail
           base=ghcr.io/lemker/uosserver:afd1c817e292-multiarch
           docker pull "$base"
-          docker run --rm --network none --read-only --cap-drop ALL --tmpfs /run --tmpfs /tmp --entrypoint /bin/sh "$base" -ec '
+          docker buildx imagetools inspect docker.io/library/gcc:14-bookworm | sed -n "1,24p"
+          docker run --rm --network none --read-only --cap-drop ALL --tmpfs /run --tmpfs /tmp --tmpfs /var/log --entrypoint /bin/sh "$base" -ec '
             cat /usr/lib/systemd/system/uos-discovery-client.service
             dpkg-query -s uos-discovery-client | grep -E "^(Version|Description|Depends):"
             ldd /usr/bin/uos-discovery-client || true
