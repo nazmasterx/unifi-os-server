@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        flavour: [geminilake]
+        flavour: [geminilake, upstream]
     env:
       FLAVOUR: ${{ matrix.flavour }}
       CPU: x86_64
@@ -1016,7 +1016,8 @@ jobs:
           if [[ -c /dev/kvm ]]; then
             accel=kvm
             if [[ ! -w /dev/kvm ]]; then
-              qemu=(sudo -u "$(id -un)" -g "$(stat -c %G /dev/kvm)" qemu-system-x86_64)
+              # Give only this unprivileged process access to the runner's KVM group.
+              qemu=(sudo -n setpriv --reuid="$(id -u)" --regid="$(id -g)" --groups="$(stat -c %g /dev/kvm)" --no-new-privs qemu-system-x86_64)
             fi
           fi
           echo "QEMU acceleration $accel"
